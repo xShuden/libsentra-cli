@@ -1,9 +1,9 @@
 name: "LibSentra Supply-Chain Security Scan"
-description: "Scan dependency manifests and lockfiles across major open-source ecosystems using the LibSentra API with optional SARIF upload."
+description: "Scan dependency manifests and lockfiles for supply-chain malware with LibSentra and upload SARIF 2.1.0 results."
 author: "LibSentra"
 branding:
   icon: "shield"
-  color: "teal"
+  color: "blue"
 
 inputs:
   api-key:
@@ -26,7 +26,7 @@ inputs:
     required: false
     default: ""
   version:
-    description: "libsentra CLI release tag (e.g. v0.1.1) or latest"
+    description: "libsentra CLI release tag (e.g. v0.1.2) or latest"
     required: false
     default: "latest"
   api-url:
