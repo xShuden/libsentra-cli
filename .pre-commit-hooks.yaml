@@ -1,0 +1,7 @@
+- id: libsentra-scan
+  name: LibSentra Supply-Chain Security Scan
+  description: Scan modified dependency manifests and lockfiles with LibSentra before committing.
+  entry: scripts/pre-commit-scan.sh
+  language: script
+  files: (^|/)(package-lock\.json|npm-shrinkwrap\.json|requirements([^/]+)?\.txt|pom\.xml|Gemfile\.lock|go\.mod|go\.sum|([^/]+\.)?packages\.lock\.json|Directory\.Packages\.props|Cargo\.lock|composer\.lock|pubspec\.lock|[^/]+\.csproj)$
+  pass_filenames: true

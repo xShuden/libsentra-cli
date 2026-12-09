@@ -14,6 +14,12 @@ Official command-line client and GitHub Action for [LibSentra](https://libsentra
 
 ## Installation
 
+### Homebrew (macOS / Linux)
+
+```sh
+brew install xShuden/tap/libsentra
+```
+
 ### Quick Install (macOS / Linux, SHA256-verified)
 
 ```sh
@@ -102,7 +108,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Scan dependencies with LibSentra
-        uses: xShuden/libsentra-cli@v0.1.3
+        uses: xShuden/libsentra-cli@v0.1.4
         with:
           api-key: ${{ secrets.LIBSENTRA_API_KEY }}
           path: "."
@@ -115,6 +121,22 @@ jobs:
         with:
           sarif_file: "libsentra.sarif"
 ```
+
+---
+
+## pre-commit Hook
+
+Scan modified dependency manifests and lockfiles before committing with [pre-commit](https://pre-commit.com/):
+
+```yaml
+repos:
+  - repo: https://github.com/xShuden/libsentra-cli
+    rev: v0.1.4
+    hooks:
+      - id: libsentra-scan
+```
+
+Requires `libsentra` installed on `PATH` (for example via `brew install xShuden/tap/libsentra`) and `LIBSENTRA_API_KEY` or `libsentra auth login`.
 
 ---
 
