@@ -180,6 +180,10 @@ func runWithFactory(argv []string, build BuildInfo, stdin io.Reader, stdout, std
 		return ExitOK
 	}
 	if errors.Is(err, errUsage) {
+		if err != errUsage {
+			msg := strings.TrimPrefix(err.Error(), errUsage.Error()+": ")
+			fmt.Fprintf(stderr, "error: %s\n", msg)
+		}
 		return ExitUsage
 	}
 	if errors.Is(err, errPolicyFailed) {

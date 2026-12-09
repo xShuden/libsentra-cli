@@ -98,7 +98,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Scan dependencies with LibSentra
-        uses: xShuden/libsentra-cli@v0.1.0
+        uses: xShuden/libsentra-cli@v0.1.1
         with:
           api-key: ${{ secrets.LIBSENTRA_API_KEY }}
           path: "."

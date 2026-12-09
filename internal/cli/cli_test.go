@@ -245,3 +245,41 @@ func TestEncryptedCredentialsCorruptWarningAndLogout(t *testing.T) {
 		t.Fatalf("expected corrupt credential warning on stderr, got: %s", errBuf.String())
 	}
 }
+
+func TestUsageErrorsPrintedToStderr(t *testing.T) {
+	cfgHome := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", cfgHome)
+	t.Setenv("HOME", cfgHome)
+	t.Setenv("LIBSENTRA_API_KEY", "")
+
+	// 1. Missing API key on lookup must print clear error and exit ExitUsage.
+	var out, errBuf bytes.Buffer
+	code := runWithFactory([]string{"lookup", "pkg:npm/lodash@4.17.21"}, BuildInfo{}, strings.NewReader(""), &out, &errBuf, testFactory("https://libsentra.com"))
+	if code != ExitUsage || !strings.Contains(errBuf.String(), "error: API key required") {
+		t.Fatalf("lookup missing key: code=%d, err=%q", code, errBuf.String())
+	}
+
+	// 2. Missing API key on scan . must print clear error and exit ExitUsage.
+	out.Reset()
+	errBuf.Reset()
+	code = runWithFactory([]string{"scan", "."}, BuildInfo{}, strings.NewReader(""), &out, &errBuf, testFactory("https://libsentra.com"))
+	if code != ExitUsage || !strings.Contains(errBuf.String(), "error: API key required") {
+		t.Fatalf("scan missing key: code=%d, err=%q", code, errBuf.String())
+	}
+
+	// 3. Invalid subcommand flag value must print descriptive error and exit ExitUsage.
+	out.Reset()
+	errBuf.Reset()
+	code = runWithFactory([]string{"scan", "--format", "bogus", "--key", "ls_live_test", "pkg:npm/lodash@4.17.21"}, BuildInfo{}, strings.NewReader(""), &out, &errBuf, testFactory("https://libsentra.com"))
+	if code != ExitUsage || !strings.Contains(errBuf.String(), "error: ") {
+		t.Fatalf("scan invalid format: code=%d, err=%q", code, errBuf.String())
+	}
+
+	// 4. Bare errUsage must print usage line without duplicating "error: usage error".
+	out.Reset()
+	errBuf.Reset()
+	code = runWithFactory([]string{"lookup"}, BuildInfo{}, strings.NewReader(""), &out, &errBuf, testFactory("https://libsentra.com"))
+	if code != ExitUsage || !strings.Contains(errBuf.String(), "usage: libsentra lookup") || strings.Contains(errBuf.String(), "error: usage error") {
+		t.Fatalf("bare errUsage: code=%d, err=%q", code, errBuf.String())
+	}
+}
