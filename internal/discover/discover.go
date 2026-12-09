@@ -47,7 +47,8 @@ func IsManifestFilename(name string) bool {
 		"packages.lock.json",
 		"directory.packages.props",
 		"cargo.lock",
-		"composer.lock":
+		"composer.lock",
+		"pubspec.lock":
 		return true
 	}
 	if strings.HasSuffix(base, ".packages.lock.json") || strings.HasSuffix(base, ".csproj") {

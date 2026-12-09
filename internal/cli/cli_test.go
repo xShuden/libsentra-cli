@@ -117,6 +117,13 @@ func TestDiffEscalationAndWatchlistComposer(t *testing.T) {
 		t.Fatalf("watchlist add php code = %d, want 0 (stderr=%s)", code, errBuf.String())
 	}
 
+	if gotEco, ok := normalizeEcosystem("dart"); !ok || gotEco != "pub" {
+		t.Fatalf("normalizeEcosystem(dart) = (%q, %v), want (\"pub\", true)", gotEco, ok)
+	}
+	if gotEco, ok := normalizeEcosystem("flutter"); !ok || gotEco != "pub" {
+		t.Fatalf("normalizeEcosystem(flutter) = (%q, %v), want (\"pub\", true)", gotEco, ok)
+	}
+
 	// Non-HTTPS webhook URL must be rejected before making a request.
 	out.Reset()
 	errBuf.Reset()

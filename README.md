@@ -1,9 +1,13 @@
+<p align="center">
+  <img src="https://libsentra.com/favicon.svg" alt="LibSentra" width="72" height="72">
+</p>
+
 # libsentra-cli
 
-Official command-line client and GitHub Action for [LibSentra](https://libsentra.com) — explainable package threat analysis across major open-source ecosystems (including **npm, PyPI, Maven, RubyGems, Go, NuGet, Cargo, and Composer**).
+Official command-line client and GitHub Action for [LibSentra](https://libsentra.com) — explainable package threat analysis across major open-source ecosystems (including **npm, PyPI, Maven, RubyGems, Go, NuGet, Cargo, Composer, and Pub**).
 
 - **Zero third-party dependencies:** built exclusively with Go's standard library.
-- **Multi-manifest auto-discovery:** scans `package-lock.json`, `requirements.txt`, `pom.xml`, `Gemfile.lock`, `go.mod`, `go.sum`, `packages.lock.json`, `*.csproj`, `Cargo.lock`, and `composer.lock`.
+- **Multi-manifest auto-discovery:** scans `package-lock.json`, `requirements.txt`, `pom.xml`, `Gemfile.lock`, `go.mod`, `go.sum`, `packages.lock.json`, `*.csproj`, `Cargo.lock`, `composer.lock`, and `pubspec.lock`.
 - **CI/CD ready:** outputs `table`, `json`, `sarif` (2.1.0), and `markdown`, with distinct exit codes (`0` clean, `3` policy failed, `4` auth/quota).
 
 ---
@@ -64,7 +68,7 @@ libsentra lookup pkg:pypi/requests@2.32.3
 # Compare two package versions and fail if verdict escalated
 libsentra diff --fail-on-escalation pkg:npm/is-odd@3.0.0 pkg:npm/is-odd@3.0.1
 
-# Analyze a private package archive (npm, pypi, maven, gem, golang, nuget, cargo, composer)
+# Analyze a private package archive (npm, pypi, maven, gem, golang, nuget, cargo, composer, pub)
 libsentra upload npm ./dist/internal-pkg-1.0.0.tgz --name internal-pkg --version 1.0.0
 
 # Manage release watchlists
@@ -98,7 +102,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Scan dependencies with LibSentra
-        uses: xShuden/libsentra-cli@v0.1.2
+        uses: xShuden/libsentra-cli@v0.1.3
         with:
           api-key: ${{ secrets.LIBSENTRA_API_KEY }}
           path: "."

@@ -616,7 +616,7 @@ func runUpload(ctx context.Context, opts *runtimeOpts, args []string, factory cl
 		return err
 	}
 	if fs.NArg() < 2 || fs.NArg() > 4 {
-		fmt.Fprintln(opts.stderr, "usage: libsentra upload [flags] <npm|pypi|maven|gem|golang|nuget|cargo|composer> <archive-file> [name] [version]")
+		fmt.Fprintln(opts.stderr, "usage: libsentra upload [flags] <npm|pypi|maven|gem|golang|nuget|cargo|composer|pub> <archive-file> [name] [version]")
 		return errUsage
 	}
 	if err := requireKey(opts); err != nil {
@@ -624,7 +624,7 @@ func runUpload(ctx context.Context, opts *runtimeOpts, args []string, factory cl
 	}
 	eco, ok := normalizeEcosystem(fs.Arg(0))
 	if !ok {
-		return fmt.Errorf("%w: ecosystem must be npm, pypi, maven, gem, golang, nuget, cargo, or composer", errUsage)
+		return fmt.Errorf("%w: ecosystem must be npm, pypi, maven, gem, golang, nuget, cargo, composer, or pub", errUsage)
 	}
 
 	pkgName := strings.TrimSpace(*nameFlag)
@@ -698,12 +698,12 @@ func runWatchlist(ctx context.Context, opts *runtimeOpts, args []string, factory
 		resp, err = opts.client.WatchlistsList(ctx)
 	case "add":
 		if fs.NArg() != 3 {
-			fmt.Fprintln(opts.stderr, "usage: libsentra watchlist add <npm|pypi|maven|gem|golang|nuget|cargo|composer> <package> <https-webhook-url>")
+			fmt.Fprintln(opts.stderr, "usage: libsentra watchlist add <npm|pypi|maven|gem|golang|nuget|cargo|composer|pub> <package> <https-webhook-url>")
 			return errUsage
 		}
 		eco, ok := normalizeEcosystem(fs.Arg(0))
 		if !ok {
-			return fmt.Errorf("%w: ecosystem must be npm, pypi, maven, gem, golang, nuget, cargo, or composer", errUsage)
+			return fmt.Errorf("%w: ecosystem must be npm, pypi, maven, gem, golang, nuget, cargo, composer, or pub", errUsage)
 		}
 		if _, wErr := api.ValidateWebhookURL(fs.Arg(2)); wErr != nil {
 			return fmt.Errorf("%w: %v", errUsage, wErr)
@@ -798,9 +798,11 @@ func normalizeEcosystem(raw string) (string, bool) {
 		eco = "cargo"
 	case "packagist", "php":
 		eco = "composer"
+	case "dart", "flutter", "pub.dev":
+		eco = "pub"
 	}
 	switch eco {
-	case "npm", "pypi", "maven", "gem", "golang", "nuget", "cargo", "composer":
+	case "npm", "pypi", "maven", "gem", "golang", "nuget", "cargo", "composer", "pub":
 		return eco, true
 	default:
 		return "", false

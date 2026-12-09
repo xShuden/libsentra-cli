@@ -15,6 +15,7 @@ func TestFindManifestsSkipsIgnoredAndAppliesExcludes(t *testing.T) {
 		"backend/requirements-dev.txt",
 		"rust/Cargo.lock",
 		"php/composer.lock",
+		"dart/pubspec.lock",
 		"dotnet/App.csproj",
 		"node_modules/evil/package-lock.json",
 		"vendor/cache/composer.lock",
@@ -39,6 +40,7 @@ func TestFindManifestsSkipsIgnoredAndAppliesExcludes(t *testing.T) {
 	want := []string{
 		"backend/requirements-dev.txt",
 		"backend/requirements.txt",
+		"dart/pubspec.lock",
 		"dotnet/App.csproj",
 		"package-lock.json",
 		"php/composer.lock",
