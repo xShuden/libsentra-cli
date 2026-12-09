@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"regexp"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -120,12 +121,12 @@ func RenderAccountProfile(w io.Writer, prof api.AccountProfile, format Format, r
 	}
 	if format == FormatMarkdown {
 		_, err := fmt.Fprintf(w, "### LibSentra Account\n- **Email:** `%s`\n- **Plan:** `%s`\n- **Daily Quota:** `%d`\n- **Verified:** `%t`\n",
-			prof.Email, prof.Plan, prof.DailyQuota, prof.EmailVerified)
+			escapeMD(prof.Email), escapeMD(prof.Plan), prof.DailyQuota, prof.EmailVerified)
 		return err
 	}
 	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
 	fmt.Fprintf(tw, "ACCOUNT\tPLAN\tDAILY QUOTA\tVERIFIED\n")
-	fmt.Fprintf(tw, "%s\t%s\t%d\t%t\n", prof.Email, prof.Plan, prof.DailyQuota, prof.EmailVerified)
+	fmt.Fprintf(tw, "%s\t%s\t%d\t%t\n", sanitizeTerminal(prof.Email), sanitizeTerminal(prof.Plan), prof.DailyQuota, prof.EmailVerified)
 	if err := tw.Flush(); err != nil {
 		return err
 	}
@@ -161,9 +162,9 @@ func RenderPackageReport(w io.Writer, status, purl string, queued bool, rep *api
 	}
 
 	if format == FormatMarkdown {
-		fmt.Fprintf(w, "### LibSentra Package Report: `%s`\n", purl)
+		fmt.Fprintf(w, "### LibSentra Package Report: `%s`\n", escapeMD(purl))
 		fmt.Fprintf(w, "- **Verdict:** %s\n- **Policy:** %s\n- **Coverage:** %s\n- **Findings:** %d\n",
-			verdictLabel, policyLabel, coverageLabel, len(findings))
+			escapeMD(verdictLabel), escapeMD(policyLabel), escapeMD(coverageLabel), len(findings))
 		if len(findings) > 0 {
 			fmt.Fprintln(w, "\n| Severity | Location | Description |")
 			fmt.Fprintln(w, "|---|---|---|")
@@ -175,7 +176,7 @@ func RenderPackageReport(w io.Writer, status, purl string, queued bool, rep *api
 						loc = fmt.Sprintf("%s:%d", loc, f.Scope.Line)
 					}
 				}
-				fmt.Fprintf(w, "| %s | `%s` | %s |\n", f.Severity, escapeMD(loc), escapeMD(f.Description))
+				fmt.Fprintf(w, "| %s | `%s` | %s |\n", escapeMD(f.Severity), escapeMD(loc), escapeMD(f.Description))
 			}
 		}
 		return nil
@@ -183,7 +184,8 @@ func RenderPackageReport(w io.Writer, status, purl string, queued bool, rep *api
 
 	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
 	fmt.Fprintf(tw, "PACKAGE\tVERDICT\tPOLICY\tCOVERAGE\tFINDINGS\n")
-	fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\n", purl, verdictLabel, policyLabel, coverageLabel, len(findings))
+	fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\n",
+		sanitizeTerminal(purl), sanitizeTerminal(verdictLabel), sanitizeTerminal(policyLabel), sanitizeTerminal(coverageLabel), len(findings))
 	if err := tw.Flush(); err != nil {
 		return err
 	}
@@ -199,7 +201,7 @@ func RenderPackageReport(w io.Writer, status, purl string, queued bool, rep *api
 					loc = fmt.Sprintf("%s:%d", loc, f.Scope.Line)
 				}
 			}
-			fmt.Fprintf(ftw, "%s\t%s\t%s\n", strings.ToUpper(f.Severity), loc, f.Description)
+			fmt.Fprintf(ftw, "%s\t%s\t%s\n", sanitizeTerminal(strings.ToUpper(f.Severity)), sanitizeTerminal(loc), sanitizeTerminal(f.Description))
 		}
 		if err := ftw.Flush(); err != nil {
 			return err
@@ -277,7 +279,7 @@ func RenderBatchReports(w io.Writer, items []BatchReportItem, format Format, rl 
 		for _, item := range items {
 			s := item.Result.Summary
 			fmt.Fprintf(w, "| `%s` | %d | %d | %d | %d | %d | %s |\n",
-				escapeMD(item.Path), s.TotalDependencies, s.Clean, s.Suspicious, s.Malicious, s.NotAnalyzed, s.OverallPolicy)
+				escapeMD(item.Path), s.TotalDependencies, s.Clean, s.Suspicious, s.Malicious, s.NotAnalyzed, escapeMD(s.OverallPolicy))
 		}
 		var flaggedRows []string
 		for _, item := range items {
@@ -289,7 +291,7 @@ func RenderBatchReports(w io.Writer, items []BatchReportItem, format Format, rl 
 						summary = dep.Findings[0].Description
 					}
 					flaggedRows = append(flaggedRows, fmt.Sprintf("| `%s` | `%s` | %s | %s | %s |",
-						escapeMD(item.Path), escapeMD(dep.PURL), HumanVerdict(v), dep.PolicyDecision, escapeMD(summary)))
+						escapeMD(item.Path), escapeMD(dep.PURL), escapeMD(HumanVerdict(v)), escapeMD(dep.PolicyDecision), escapeMD(summary)))
 				}
 			}
 		}
@@ -309,7 +311,7 @@ func RenderBatchReports(w io.Writer, items []BatchReportItem, format Format, rl 
 	for _, item := range items {
 		s := item.Result.Summary
 		fmt.Fprintf(tw, "%s\t%d\t%d\t%d\t%d\t%d\t%s\n",
-			item.Path, s.TotalDependencies, s.Clean, s.Suspicious, s.Malicious, s.NotAnalyzed, s.OverallPolicy)
+			sanitizeTerminal(item.Path), s.TotalDependencies, s.Clean, s.Suspicious, s.Malicious, s.NotAnalyzed, sanitizeTerminal(s.OverallPolicy))
 	}
 	if len(items) > 1 {
 		fmt.Fprintf(tw, "TOTAL (%d)\t%d\t%d\t%d\t%d\t%d\t%s\n",
@@ -333,7 +335,8 @@ func RenderBatchReports(w io.Writer, items []BatchReportItem, format Format, rl 
 				if len(dep.Findings) > 0 {
 					top = dep.Findings[0].Description
 				}
-				fmt.Fprintf(w, "  [%s] %s (%s): %s\n", HumanVerdict(v), dep.PURL, item.Path, top)
+				fmt.Fprintf(w, "  [%s] %s (%s): %s\n",
+					sanitizeTerminal(HumanVerdict(v)), sanitizeTerminal(dep.PURL), sanitizeTerminal(item.Path), sanitizeTerminal(top))
 			}
 		}
 	}
@@ -348,7 +351,9 @@ func RenderDiff(w io.Writer, d api.DiffResult, format Format, raw []byte, rl api
 	}
 	if format == FormatMarkdown {
 		fmt.Fprintf(w, "### LibSentra Version Diff\n- **From:** `%s` (%s)\n- **To:** `%s` (%s)\n- **Verdict Escalated:** `%t`\n- **Summary:** %s\n",
-			d.FromPURL, HumanVerdict(d.FromVerdict), d.ToPURL, HumanVerdict(d.ToVerdict), d.VerdictEscalated, d.Summary)
+			escapeMD(d.FromPURL), escapeMD(HumanVerdict(d.FromVerdict)),
+			escapeMD(d.ToPURL), escapeMD(HumanVerdict(d.ToVerdict)),
+			d.VerdictEscalated, escapeMD(d.Summary))
 		if len(d.AddedFindings) > 0 {
 			fmt.Fprintln(w, "\n| Layer | Severity | Location | Added Finding |")
 			fmt.Fprintln(w, "|---|---|---|---|")
@@ -362,22 +367,23 @@ func RenderDiff(w io.Writer, d api.DiffResult, format Format, raw []byte, rl api
 	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
 	fmt.Fprintf(tw, "FROM\tTO\tSTATUS\tESCALATED\tADDED\tREMOVED\n")
 	fmt.Fprintf(tw, "%s (%s)\t%s (%s)\t%s\t%t\t%d\t%d\n",
-		d.FromPURL, HumanVerdict(d.FromVerdict),
-		d.ToPURL, HumanVerdict(d.ToVerdict),
-		d.Status, d.VerdictEscalated, len(d.AddedFindings), len(d.RemovedFindings),
+		sanitizeTerminal(d.FromPURL), sanitizeTerminal(HumanVerdict(d.FromVerdict)),
+		sanitizeTerminal(d.ToPURL), sanitizeTerminal(HumanVerdict(d.ToVerdict)),
+		sanitizeTerminal(d.Status), d.VerdictEscalated, len(d.AddedFindings), len(d.RemovedFindings),
 	)
 	if err := tw.Flush(); err != nil {
 		return err
 	}
 	if d.Summary != "" {
-		fmt.Fprintf(w, "Summary: %s\n", d.Summary)
+		fmt.Fprintf(w, "Summary: %s\n", sanitizeTerminal(d.Summary))
 	}
 	for _, f := range d.AddedFindings {
 		loc := f.Location
 		if loc == "" {
 			loc = "-"
 		}
-		fmt.Fprintf(w, "  + [%s] %s (%s): %s\n", strings.ToUpper(f.Severity), f.CheckLayer, loc, f.Description)
+		fmt.Fprintf(w, "  + [%s] %s (%s): %s\n",
+			sanitizeTerminal(strings.ToUpper(f.Severity)), sanitizeTerminal(f.CheckLayer), sanitizeTerminal(loc), sanitizeTerminal(f.Description))
 	}
 	writeRateLimitLine(w, rl)
 	return nil
@@ -405,8 +411,43 @@ func writeRateLimitLine(w io.Writer, rl api.RateLimit) {
 	fmt.Fprintf(w, "Quota: %d/%d remaining today\n", rl.Remaining, rl.Limit)
 }
 
+var ansiEscapeRe = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])|\x9b[0-?]*[ -/]*[@-~]`)
+
+func stripANSIAndControls(s string) string {
+	clean := ansiEscapeRe.ReplaceAllString(s, "")
+	var b strings.Builder
+	b.Grow(len(clean))
+	for _, r := range clean {
+		if r == '\t' || r == '\n' {
+			b.WriteRune(r)
+			continue
+		}
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func sanitizeTerminal(s string) string {
+	r := stripANSIAndControls(s)
+	r = strings.ReplaceAll(r, "\r", " ")
+	r = strings.ReplaceAll(r, "\n", " ")
+	r = strings.ReplaceAll(r, "\t", "    ")
+	return strings.TrimSpace(r)
+}
+
 func escapeMD(s string) string {
-	r := strings.ReplaceAll(s, "|", "\\|")
+	r := stripANSIAndControls(s)
+	r = strings.ReplaceAll(r, "\\", "\\\\")
+	r = strings.ReplaceAll(r, "`", "\\`")
+	r = strings.ReplaceAll(r, "|", "\\|")
+	r = strings.ReplaceAll(r, "<", "&lt;")
+	r = strings.ReplaceAll(r, ">", "&gt;")
+	r = strings.ReplaceAll(r, "[", "\\[")
+	r = strings.ReplaceAll(r, "]", "\\]")
+	r = strings.ReplaceAll(r, "\t", "    ")
 	r = strings.ReplaceAll(r, "\n", " ")
 	return strings.TrimSpace(r)
 }

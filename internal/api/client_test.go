@@ -23,10 +23,48 @@ func TestValidateBaseURL(t *testing.T) {
 			t.Fatalf("expected loopback %q allowed, got %v", local, err)
 		}
 	}
-	for _, bad := range []string{"http://libsentra.com", "http://example.org", "ftp://libsentra.com", "not-a-url"} {
+	for _, bad := range []string{
+		"http://libsentra.com",
+		"http://example.org",
+		"ftp://libsentra.com",
+		"not-a-url",
+		"https://192.168.1.10",
+		"https://169.254.169.254",
+		"https://10.0.0.5",
+		"https://[::1]",
+		"https://metadata.internal",
+		"https://user:pass@libsentra.com",
+	} {
 		if _, err := ValidateBaseURL(bad); err == nil {
 			t.Fatalf("expected %q to be rejected", bad)
 		}
+	}
+	if _, err := NewClient("https://10.0.0.5", "k", "1.0.0", WithAllowPrivateAPI(true)); err != nil {
+		t.Fatalf("expected private API with opt-in allowed, got %v", err)
+	}
+}
+
+func TestValidateWebhookURLAndExtractError(t *testing.T) {
+	if _, err := ValidateWebhookURL("https://hooks.example.com/libsentra"); err != nil {
+		t.Fatalf("valid webhook rejected: %v", err)
+	}
+	for _, bad := range []string{
+		"http://hooks.example.com/hook",
+		"https://192.168.1.20/hook",
+		"https://169.254.169.254/latest",
+		"https://localhost/hook",
+		"https://user:pass@hooks.example.com/hook",
+	} {
+		if _, err := ValidateWebhookURL(bad); err == nil {
+			t.Fatalf("expected invalid webhook %q to fail", bad)
+		}
+	}
+
+	if got := extractErrorMessage([]byte("<html>stack trace secret path /root/.env</html>")); got != "unexpected server error" {
+		t.Fatalf("extractErrorMessage raw HTML = %q, want unexpected server error", got)
+	}
+	if got := extractErrorMessage([]byte(`{"error":"bad request\nline2"}`)); got != "bad request line2" {
+		t.Fatalf("extractErrorMessage json = %q", got)
 	}
 }
 

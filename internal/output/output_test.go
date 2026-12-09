@@ -68,3 +68,40 @@ func TestMergeSARIF(t *testing.T) {
 		t.Fatalf("merged runs = %d, want 2", len(doc.Runs))
 	}
 }
+
+func TestTerminalAndMarkdownSanitization(t *testing.T) {
+	items := []BatchReportItem{
+		{
+			Path: "package-lock.json",
+			Result: api.BatchScanResult{
+				Summary: api.BatchSummary{TotalDependencies: 1, Malicious: 1, OverallPolicy: "BLOCK"},
+				Dependencies: []api.DependencyResult{
+					{
+						PURL:           "pkg:npm/evil\x1b[31mFAKE\x1b[0m@1.0.0",
+						Verdict:        "MALICIOUS",
+						PolicyDecision: "BLOCK",
+						Findings: []api.DependencyFinding{
+							{Severity: "high", Description: "bad\\|`pipe\tcol<script>alert(1)</script>"},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	var tb bytes.Buffer
+	if err := RenderBatchReports(&tb, items, FormatTable, api.RateLimit{}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(tb.String(), "\x1b") || strings.Contains(tb.String(), "\t") {
+		t.Fatalf("table output must strip ANSI escapes and tabs:\n%q", tb.String())
+	}
+
+	var md bytes.Buffer
+	if err := RenderBatchReports(&md, items, FormatMarkdown, api.RateLimit{}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(md.String(), "<script>") || strings.Contains(md.String(), "\x1b") || !strings.Contains(md.String(), "\\\\") {
+		t.Fatalf("markdown output must neutralize HTML/backslashes/ANSI:\n%s", md.String())
+	}
+}

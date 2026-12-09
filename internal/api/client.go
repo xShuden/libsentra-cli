@@ -63,11 +63,13 @@ func (e *APIError) IsAuthOrQuota() bool {
 
 // Client is a concurrency-safe HTTPS client for the LibSentra API.
 type Client struct {
-	baseURL    string
-	apiKey     string
-	userAgent  string
-	httpClient *http.Client
-	backoff    func(attempt int) time.Duration
+	baseURL      string
+	apiKey       string
+	userAgent    string
+	allowPrivate bool
+	customHTTP   bool
+	httpClient   *http.Client
+	backoff      func(attempt int) time.Duration
 }
 
 // Option configures a Client.
@@ -78,7 +80,15 @@ func WithHTTPClient(hc *http.Client) Option {
 	return func(c *Client) {
 		if hc != nil {
 			c.httpClient = hc
+			c.customHTTP = true
 		}
+	}
+}
+
+// WithAllowPrivateAPI permits private/internal HTTPS endpoints (e.g. self-hosted deployments).
+func WithAllowPrivateAPI(allow bool) Option {
+	return func(c *Client) {
+		c.allowPrivate = allow
 	}
 }
 
@@ -100,8 +110,12 @@ func WithBackoff(fn func(attempt int) time.Duration) Option {
 	}
 }
 
-// ValidateBaseURL verifies that baseURL uses HTTPS (or HTTP solely for loopback testing).
+// ValidateBaseURL verifies that baseURL uses HTTPS to a public host (or HTTP/HTTPS on loopback for local dev).
 func ValidateBaseURL(raw string) (string, error) {
+	return validateBaseURL(raw, false)
+}
+
+func validateBaseURL(raw string, allowPrivate bool) (string, error) {
 	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
 	if trimmed == "" {
 		return DefaultBaseURL, nil
@@ -110,10 +124,21 @@ func ValidateBaseURL(raw string) (string, error) {
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return "", fmt.Errorf("invalid API URL %q", raw)
 	}
+	if u.User != nil {
+		return "", errors.New("API URL must not contain embedded credentials")
+	}
 	scheme := strings.ToLower(u.Scheme)
 	host := u.Hostname()
 	switch scheme {
 	case "https":
+		if !allowPrivate {
+			if isRestrictedHostname(host) {
+				return "", fmt.Errorf("API URL must use a public host, got %q (pass --allow-private-api for internal hosts)", host)
+			}
+			if ip := net.ParseIP(host); ip != nil && isPrivateOrRestrictedIP(ip) {
+				return "", fmt.Errorf("API URL must use a public IP address, got %q (pass --allow-private-api for internal hosts)", host)
+			}
+		}
 		return trimmed, nil
 	case "http":
 		if isLoopbackHost(host) {
@@ -125,6 +150,29 @@ func ValidateBaseURL(raw string) (string, error) {
 	}
 }
 
+// ValidateWebhookURL validates that a watchlist webhook URL is HTTPS and not targeting internal networks.
+func ValidateWebhookURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "", fmt.Errorf("invalid webhook URL %q", raw)
+	}
+	if u.User != nil {
+		return "", errors.New("webhook URL must not contain embedded credentials")
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return "", errors.New("webhook URL must use https://")
+	}
+	host := u.Hostname()
+	if isRestrictedHostname(host) {
+		return "", fmt.Errorf("webhook URL must target a public host, got %q", host)
+	}
+	if ip := net.ParseIP(host); ip != nil && isPrivateOrRestrictedIP(ip) {
+		return "", fmt.Errorf("webhook URL must not target private or link-local IP %q", host)
+	}
+	return trimmed, nil
+}
+
 func isLoopbackHost(host string) bool {
 	h := strings.ToLower(strings.TrimSpace(host))
 	if h == "localhost" {
@@ -134,23 +182,38 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+func isRestrictedHostname(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	return h == "localhost" ||
+		strings.HasSuffix(h, ".localhost") ||
+		strings.HasSuffix(h, ".local") ||
+		strings.HasSuffix(h, ".internal")
+}
+
+func isPrivateOrRestrictedIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	return ip.IsLoopback() ||
+		ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() ||
+		ip.IsUnspecified()
+}
+
 // NewClient constructs a validated LibSentra API client.
 func NewClient(baseURL, apiKey, version string, opts ...Option) (*Client, error) {
-	cleanURL, err := ValidateBaseURL(baseURL)
-	if err != nil {
-		return nil, err
-	}
 	v := strings.TrimSpace(version)
 	if v == "" {
 		v = "dev"
 	}
 	c := &Client{
-		baseURL:   cleanURL,
 		apiKey:    strings.TrimSpace(apiKey),
 		userAgent: fmt.Sprintf("libsentra-cli/%s (%s/%s)", v, runtime.GOOS, runtime.GOARCH),
-		httpClient: &http.Client{
-			Timeout: 190 * time.Second,
-		},
 		backoff: func(attempt int) time.Duration {
 			switch attempt {
 			case 0:
@@ -162,6 +225,60 @@ func NewClient(baseURL, apiKey, version string, opts ...Option) (*Client, error)
 	}
 	for _, opt := range opts {
 		opt(c)
+	}
+
+	cleanURL, err := validateBaseURL(baseURL, c.allowPrivate)
+	if err != nil {
+		return nil, err
+	}
+	c.baseURL = cleanURL
+
+	if !c.customHTTP {
+		parsedBase, _ := url.Parse(cleanURL)
+		dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+		tr := &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          10,
+			IdleConnTimeout:       60 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if c.allowPrivate || (parsedBase != nil && isLoopbackHost(parsedBase.Hostname())) {
+					return dialer.DialContext(ctx, network, addr)
+				}
+				host, port, splitErr := net.SplitHostPort(addr)
+				if splitErr != nil {
+					return nil, splitErr
+				}
+				ips, lookupErr := net.DefaultResolver.LookupIPAddr(ctx, host)
+				if lookupErr != nil || len(ips) == 0 {
+					return nil, fmt.Errorf("resolve %q: %w", host, lookupErr)
+				}
+				for _, resolved := range ips {
+					if isPrivateOrRestrictedIP(resolved.IP) {
+						return nil, fmt.Errorf("refusing connection to non-public IP %s resolved for %q", resolved.IP.String(), host)
+					}
+				}
+				return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+			},
+		}
+		c.httpClient = &http.Client{
+			Timeout:   190 * time.Second,
+			Transport: tr,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 3 {
+					return errors.New("stopped after too many redirects")
+				}
+				if _, err := validateBaseURL(req.URL.String(), c.allowPrivate); err != nil {
+					return err
+				}
+				if parsedBase != nil && !strings.EqualFold(req.URL.Host, parsedBase.Host) {
+					return errors.New("refusing cross-origin API redirect")
+				}
+				return nil
+			},
+		}
 	}
 	return c, nil
 }
@@ -397,17 +514,27 @@ func (c *Client) UploadArchive(ctx context.Context, eco, name, version, filename
 	return rep, resp, nil
 }
 
+// Logout calls POST /api/v1/auth/logout (best-effort session/logout cleanup).
+func (c *Client) Logout(ctx context.Context) error {
+	_, err := c.do(ctx, http.MethodPost, "/api/v1/auth/logout", "", nil)
+	return err
+}
+
 // WatchlistsList calls GET /api/v1/watchlists.
 func (c *Client) WatchlistsList(ctx context.Context) (Response, error) {
 	return c.do(ctx, http.MethodGet, "/api/v1/watchlists", "", nil)
 }
 
-// WatchlistAdd calls POST /api/v1/watchlists.
+// WatchlistAdd calls POST /api/v1/watchlists after validating webhookURL.
 func (c *Client) WatchlistAdd(ctx context.Context, eco, pkgName, webhookURL string) (Response, error) {
+	cleanWebhook, err := ValidateWebhookURL(webhookURL)
+	if err != nil {
+		return Response{}, err
+	}
 	payload, err := json.Marshal(map[string]string{
 		"ecosystem":    strings.TrimSpace(eco),
 		"package_name": strings.TrimSpace(pkgName),
-		"webhook_url":  strings.TrimSpace(webhookURL),
+		"webhook_url":  cleanWebhook,
 	})
 	if err != nil {
 		return Response{}, err
@@ -547,16 +674,27 @@ func extractErrorMessage(raw []byte) string {
 		Message string `json:"message"`
 	}
 	if err := json.Unmarshal(raw, &doc); err == nil {
-		if msg := strings.TrimSpace(doc.Error); msg != "" {
-			return msg
-		}
-		if msg := strings.TrimSpace(doc.Message); msg != "" {
-			return msg
+		for _, candidate := range []string{doc.Error, doc.Message} {
+			cleaned := sanitizeSingleLine(candidate, 160)
+			if cleaned != "" {
+				return cleaned
+			}
 		}
 	}
-	trimmed := strings.TrimSpace(string(raw))
-	if len(trimmed) > 200 {
-		trimmed = trimmed[:200] + "..."
+	return "unexpected server error"
+}
+
+func sanitizeSingleLine(s string, maxLen int) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(s) {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteRune(r)
+		if maxLen > 0 && b.Len() >= maxLen {
+			break
+		}
 	}
-	return trimmed
+	return strings.Join(strings.Fields(b.String()), " ")
 }

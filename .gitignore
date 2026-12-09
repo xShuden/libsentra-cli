@@ -1,6 +1,8 @@
 /bin/
 /dist/
+/sast/
 *.sarif
 /libsentra
 coverage.out
 .DS_Store
+/sast/

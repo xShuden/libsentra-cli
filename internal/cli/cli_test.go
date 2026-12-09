@@ -21,6 +21,7 @@ func testFactory(u string) clientFactory {
 
 func TestScanDirectoryAndPolicyExitCodes(t *testing.T) {
 	work := t.TempDir()
+	t.Chdir(work)
 	lockPath := filepath.Join(work, "package-lock.json")
 	if err := os.WriteFile(lockPath, []byte(`{"name":"demo","lockfileVersion":3}`), 0o644); err != nil {
 		t.Fatal(err)
@@ -47,33 +48,33 @@ func TestScanDirectoryAndPolicyExitCodes(t *testing.T) {
 
 	// Unauthenticated / invalid token returns ExitAuthOrQuota (4).
 	var out, errBuf bytes.Buffer
-	code := runWithFactory([]string{"--key", "bad", "scan", work}, BuildInfo{Version: "1.0.0"}, strings.NewReader(""), &out, &errBuf, testFactory(srv.URL))
+	code := runWithFactory([]string{"--key", "bad", "scan", "."}, BuildInfo{Version: "1.0.0"}, strings.NewReader(""), &out, &errBuf, testFactory(srv.URL))
 	if code != ExitAuthOrQuota {
 		t.Fatalf("unauth scan code = %d, want %d (stderr=%s)", code, ExitAuthOrQuota, errBuf.String())
 	}
 
-	// Malicious finding with SARIF file output returns ExitPolicyFailed (3) and writes SARIF.
-	sarifOut := filepath.Join(t.TempDir(), "libsentra.sarif")
+	// Malicious finding with SARIF file output inside workspace returns ExitPolicyFailed (3) and writes SARIF.
+	sarifOut := "libsentra.sarif"
 	out.Reset()
 	errBuf.Reset()
-	code = runWithFactory([]string{"--key", "ls_live_test", "scan", "--format", "sarif", "--out", sarifOut, work}, BuildInfo{Version: "1.0.0"}, strings.NewReader(""), &out, &errBuf, testFactory(srv.URL))
+	code = runWithFactory([]string{"--key", "ls_live_test", "scan", "--format", "sarif", "--out", sarifOut, "."}, BuildInfo{Version: "1.0.0"}, strings.NewReader(""), &out, &errBuf, testFactory(srv.URL))
 	if code != ExitPolicyFailed {
 		t.Fatalf("malicious scan code = %d, want %d (stderr=%s)", code, ExitPolicyFailed, errBuf.String())
 	}
-	rawSarif, err := os.ReadFile(sarifOut)
+	rawSarif, err := os.ReadFile(filepath.Join(work, sarifOut))
 	if err != nil || !strings.Contains(string(rawSarif), "libsentra/malicious-package") {
 		t.Fatalf("expected SARIF output written to %s, err=%v", sarifOut, err)
 	}
 
 	// Config ignore_purls suppresses malicious exit code -> returns ExitOK (0).
-	cfgPath := filepath.Join(work, ".libsentra.json")
+	cfgPath := ".libsentra.json"
 	cfgRaw, _ := json.Marshal(projectConfig{IgnorePURLs: []string{"pkg:npm/evil@1.0.0"}})
-	if err := os.WriteFile(cfgPath, cfgRaw, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(work, cfgPath), cfgRaw, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	out.Reset()
 	errBuf.Reset()
-	code = runWithFactory([]string{"--config", cfgPath, "--key", "ls_live_test", "scan", "--format", "markdown", work}, BuildInfo{Version: "1.0.0"}, strings.NewReader(""), &out, &errBuf, testFactory(srv.URL))
+	code = runWithFactory([]string{"--config", cfgPath, "--key", "ls_live_test", "scan", "--format", "markdown", "."}, BuildInfo{Version: "1.0.0"}, strings.NewReader(""), &out, &errBuf, testFactory(srv.URL))
 	if code != ExitOK {
 		t.Fatalf("ignored PURL scan code = %d, want %d (stderr=%s)", code, ExitOK, errBuf.String())
 	}
@@ -114,5 +115,133 @@ func TestDiffEscalationAndWatchlistComposer(t *testing.T) {
 	code = runWithFactory([]string{"--key", "ls_live_test", "watchlist", "add", "php", "symfony/console", "https://hooks.example/wl"}, BuildInfo{}, strings.NewReader(""), &out, &errBuf, testFactory(srv.URL))
 	if code != ExitOK {
 		t.Fatalf("watchlist add php code = %d, want 0 (stderr=%s)", code, errBuf.String())
+	}
+
+	// Non-HTTPS webhook URL must be rejected before making a request.
+	out.Reset()
+	errBuf.Reset()
+	code = runWithFactory([]string{"--key", "ls_live_test", "watchlist", "add", "npm", "lodash", "http://hooks.example/wl"}, BuildInfo{}, strings.NewReader(""), &out, &errBuf, testFactory(srv.URL))
+	if code != ExitUsage {
+		t.Fatalf("http webhook code = %d, want ExitUsage (%d), stderr=%s", code, ExitUsage, errBuf.String())
+	}
+}
+
+func TestPathTraversalSymlinkAndUploadGuards(t *testing.T) {
+	outside := t.TempDir()
+	outsideSecret := filepath.Join(outside, "secret.json")
+	if err := os.WriteFile(outsideSecret, []byte(`{"name":"outside"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outsideOut := filepath.Join(outside, "escaped.sarif")
+
+	work := t.TempDir()
+	t.Chdir(work)
+
+	if err := os.WriteFile(filepath.Join(work, "requirements.txt"), []byte("requests==2.32.3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	symIn := filepath.Join(work, "link.txt")
+	if err := os.Symlink(outsideSecret, symIn); err != nil {
+		t.Skipf("symlink creation unavailable: %v", err)
+	}
+	symOut := filepath.Join(work, "outlink.sarif")
+	if err := os.Symlink(outsideOut, symOut); err != nil {
+		t.Skipf("symlink creation unavailable: %v", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"filename":"requirements.txt","summary":{"total_dependencies":1,"clean":1,"overall_policy":"ALLOW"},"dependencies":[{"purl":"pkg:pypi/requests@2.32.3","ecosystem":"pypi","status":"analyzed","verdict":"NO_MALWARE_DETECTED","policy_decision":"ALLOW"}]}`))
+	}))
+	defer srv.Close()
+
+	// --out escaping workspace or targeting symlink must fail cleanly without writing outside.
+	for _, outTarget := range []string{"../escaped.sarif", outsideOut, symOut} {
+		var out, errBuf bytes.Buffer
+		code := runWithFactory([]string{"--key", "ls_live_test", "--out", outTarget, "manifest", "requirements.txt"}, BuildInfo{}, strings.NewReader(""), &out, &errBuf, testFactory(srv.URL))
+		if code == ExitOK {
+			t.Fatalf("expected --out %q to be rejected", outTarget)
+		}
+		if _, err := os.Stat(outsideOut); err == nil {
+			t.Fatalf("file was written outside workspace at %s", outsideOut)
+		}
+	}
+
+	// Input manifest escaping workspace or symlink must fail.
+	for _, inTarget := range []string{outsideSecret, symIn, "../secret.json"} {
+		var out, errBuf bytes.Buffer
+		code := runWithFactory([]string{"--key", "ls_live_test", "manifest", inTarget}, BuildInfo{}, strings.NewReader(""), &out, &errBuf, testFactory(srv.URL))
+		if code == ExitOK {
+			t.Fatalf("expected manifest %q to be rejected", inTarget)
+		}
+	}
+
+	// Upload escaping workspace or symlink must fail.
+	for _, upTarget := range []string{outsideSecret, symIn} {
+		var out, errBuf bytes.Buffer
+		code := runWithFactory([]string{"--key", "ls_live_test", "upload", "npm", upTarget}, BuildInfo{}, strings.NewReader(""), &out, &errBuf, testFactory(srv.URL))
+		if code == ExitOK {
+			t.Fatalf("expected upload %q to be rejected", upTarget)
+		}
+	}
+
+	// Config escaping workspace or symlink must fail with ExitUsage.
+	for _, cfgTarget := range []string{outsideSecret, symIn} {
+		var out, errBuf bytes.Buffer
+		code := runWithFactory([]string{"--config", cfgTarget, "--key", "ls_live_test", "lookup", "pkg:npm/lodash@4.17.21"}, BuildInfo{}, strings.NewReader(""), &out, &errBuf, testFactory(srv.URL))
+		if code != ExitUsage {
+			t.Fatalf("expected config %q to return ExitUsage, got %d (%s)", cfgTarget, code, errBuf.String())
+		}
+	}
+}
+
+func TestEncryptedCredentialsCorruptWarningAndLogout(t *testing.T) {
+	cfgHome := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", cfgHome)
+	t.Setenv("HOME", cfgHome)
+
+	const secretKey = "ls_live_top_secret_value_123"
+	path, err := saveCredentials(credentialsFile{
+		APIKey:    secretKey,
+		APIURL:    "https://libsentra.com",
+		Email:     "dev@example.com",
+		UpdatedAt: "2026-12-09T00:00:00Z",
+	})
+	if err != nil {
+		t.Fatalf("saveCredentials failed: %v", err)
+	}
+
+	rawOnDisk, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawOnDisk), secretKey) {
+		t.Fatal("credentials.json must NOT store API key in plaintext")
+	}
+
+	loaded, legacy, err := loadCredentials()
+	if err != nil || legacy || loaded.APIKey != secretKey {
+		t.Fatalf("loadCredentials = (%+v, legacy=%v, err=%v)", loaded, legacy, err)
+	}
+
+	// Logout removes stored credentials and prints server revocation notice.
+	var out, errBuf bytes.Buffer
+	code := runWithFactory([]string{"auth", "logout"}, BuildInfo{}, strings.NewReader(""), &out, &errBuf, testFactory("https://libsentra.com"))
+	if code != ExitOK || !strings.Contains(out.String(), "libsentra.com/account") {
+		t.Fatalf("logout code=%d, out=%q, err=%q", code, out.String(), errBuf.String())
+	}
+
+	// Corrupt credentials file produces a visible warning on stderr.
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	_ = runWithFactory([]string{"lookup", "pkg:npm/lodash@4.17.21"}, BuildInfo{}, strings.NewReader(""), &out, &errBuf, testFactory("https://libsentra.com"))
+	if !strings.Contains(errBuf.String(), "warning: could not read stored credentials") {
+		t.Fatalf("expected corrupt credential warning on stderr, got: %s", errBuf.String())
 	}
 }

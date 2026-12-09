@@ -2,7 +2,7 @@
 package cli
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -41,27 +41,22 @@ type projectConfig struct {
 	IgnorePURLs  []string `json:"ignore_purls,omitempty"`
 }
 
-type credentialsFile struct {
-	APIKey    string `json:"api_key"`
-	APIURL    string `json:"api_url,omitempty"`
-	Email     string `json:"email,omitempty"`
-	UpdatedAt string `json:"updated_at,omitempty"`
-}
-
 type runtimeOpts struct {
-	build      BuildInfo
-	apiURL     string
-	apiKey     string
-	failOn     policy.Threshold
-	format     output.Format
-	outPath    string
-	configPath string
-	project    projectConfig
-	ignore     policy.IgnoreSet
-	client     *api.Client
-	stdin      io.Reader
-	stdout     io.Writer
-	stderr     io.Writer
+	build              BuildInfo
+	apiURL             string
+	apiKey             string
+	failOn             policy.Threshold
+	format             output.Format
+	outPath            string
+	configPath         string
+	allowExternalPaths bool
+	allowPrivateAPI    bool
+	project            projectConfig
+	ignore             policy.IgnoreSet
+	client             *api.Client
+	stdin              io.Reader
+	stdout             io.Writer
+	stderr             io.Writer
 }
 
 var errUsage = errors.New("usage error")
@@ -83,6 +78,8 @@ func runWithFactory(argv []string, build BuildInfo, stdin io.Reader, stdout, std
 	flagFormat := rootFS.String("format", "", "Output format: table, json, sarif, or markdown")
 	flagOut := rootFS.String("out", "", "Write rendered output to file")
 	flagConfig := rootFS.String("config", ".libsentra.json", "Optional project config JSON path")
+	flagAllowExternal := rootFS.Bool("allow-external-paths", false, "Allow reading/writing paths outside the current working directory")
+	flagAllowPrivate := rootFS.Bool("allow-private-api", false, "Allow private/internal HTTPS API hosts")
 	flagHelp := rootFS.Bool("help", false, "Show usage")
 	flagH := rootFS.Bool("h", false, "Show usage")
 
@@ -114,13 +111,18 @@ func runWithFactory(argv []string, build BuildInfo, stdin io.Reader, stdout, std
 		return ExitOK
 	}
 
-	proj, err := loadProjectConfig(*flagConfig)
+	proj, err := loadProjectConfig(*flagConfig, *flagAllowExternal)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: load config %q: %v\n", *flagConfig, err)
 		return ExitUsage
 	}
 
-	creds, _ := loadCredentials()
+	creds, legacyPlaintext, credErr := loadCredentials()
+	if credErr != nil && !errors.Is(credErr, os.ErrNotExist) {
+		fmt.Fprintf(stderr, "warning: could not read stored credentials (%v); use --key or LIBSENTRA_API_KEY\n", credErr)
+	} else if legacyPlaintext {
+		fmt.Fprintln(stderr, "warning: stored credentials use legacy plaintext format; re-run `libsentra auth login` to encrypt")
+	}
 
 	resolvedURL := firstNonEmpty(*flagAPI, os.Getenv("LIBSENTRA_API_URL"), creds.APIURL, api.DefaultBaseURL)
 	resolvedKey := firstNonEmpty(*flagKey, os.Getenv("LIBSENTRA_API_KEY"), creds.APIKey)
@@ -139,37 +141,41 @@ func runWithFactory(argv []string, build BuildInfo, stdin io.Reader, stdout, std
 		return ExitUsage
 	}
 
-	if factory == nil {
-		factory = func(u, k, ver string) (*api.Client, error) {
-			return api.NewClient(u, k, ver)
+	allowPrivate := *flagAllowPrivate
+	effectiveFactory := factory
+	if effectiveFactory == nil {
+		effectiveFactory = func(u, k, ver string) (*api.Client, error) {
+			return api.NewClient(u, k, ver, api.WithAllowPrivateAPI(allowPrivate))
 		}
 	}
-	client, err := factory(resolvedURL, resolvedKey, build.Version)
+	client, err := effectiveFactory(resolvedURL, resolvedKey, build.Version)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return ExitUsage
 	}
 
 	opts := &runtimeOpts{
-		build:      build,
-		apiURL:     resolvedURL,
-		apiKey:     resolvedKey,
-		failOn:     threshold,
-		format:     format,
-		outPath:    strings.TrimSpace(*flagOut),
-		configPath: *flagConfig,
-		project:    proj,
-		ignore:     policy.NewIgnoreSet(proj.IgnorePURLs),
-		client:     client,
-		stdin:      stdin,
-		stdout:     stdout,
-		stderr:     stderr,
+		build:              build,
+		apiURL:             resolvedURL,
+		apiKey:             resolvedKey,
+		failOn:             threshold,
+		format:             format,
+		outPath:            strings.TrimSpace(*flagOut),
+		configPath:         *flagConfig,
+		allowExternalPaths: *flagAllowExternal,
+		allowPrivateAPI:    allowPrivate,
+		project:            proj,
+		ignore:             policy.NewIgnoreSet(proj.IgnorePURLs),
+		client:             client,
+		stdin:              stdin,
+		stdout:             stdout,
+		stderr:             stderr,
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	err = dispatch(ctx, opts, sub, args[1:], factory)
+	err = dispatch(ctx, opts, sub, args[1:], effectiveFactory)
 	if err == nil {
 		return ExitOK
 	}
@@ -282,8 +288,10 @@ func runAuth(ctx context.Context, opts *runtimeOpts, args []string, factory clie
 			token = strings.TrimSpace(string(raw))
 		} else if token == "" && opts.stdin != nil {
 			fmt.Fprint(opts.stderr, "Enter LibSentra API key (ls_live_...): ")
-			reader := bufio.NewReader(opts.stdin)
-			line, _ := reader.ReadString('\n')
+			line, readErr := readSecretLine(opts.stdin, opts.stderr)
+			if readErr != nil {
+				return fmt.Errorf("read API key: %w", readErr)
+			}
 			token = strings.TrimSpace(line)
 		}
 		if token == "" {
@@ -330,14 +338,19 @@ func runAuth(ctx context.Context, opts *runtimeOpts, args []string, factory clie
 			return output.RenderAccountProfile(w, prof, opts.format, meta.Body, meta.RateLimit)
 		})
 	case "logout":
-		p, err := credentialsPath()
+		if opts.client != nil && opts.apiKey != "" {
+			_ = opts.client.Logout(ctx)
+		}
+		dir, err := credentialsDir()
 		if err != nil {
 			return err
 		}
+		p := filepath.Join(dir, "credentials.json")
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		fmt.Fprintf(opts.stdout, "Removed stored credentials (%s)\n", p)
+		_ = os.Remove(localKeyPath(dir))
+		fmt.Fprintf(opts.stdout, "Removed stored credentials (%s). Note: API keys remain active until revoked at https://libsentra.com/account\n", p)
 		return nil
 	default:
 		fmt.Fprintln(opts.stderr, "usage: libsentra auth <login|status|logout>")
@@ -440,21 +453,28 @@ func runScan(ctx context.Context, opts *runtimeOpts, args []string, factory clie
 		return nil
 	}
 
-	info, err := os.Stat(target)
+	info, err := os.Lstat(target)
 	if err != nil {
 		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing symlink scan target %q", target)
 	}
 	if !info.IsDir() {
 		return scanFiles(ctx, opts, "", []string{target})
 	}
-	files, err := discover.FindManifests(target, opts.project.ExcludePaths)
+	safeDir, err := resolveSafeWorkspaceDir(target, opts.allowExternalPaths)
+	if err != nil {
+		return err
+	}
+	files, err := discover.FindManifests(safeDir, opts.project.ExcludePaths)
 	if err != nil {
 		return err
 	}
 	if len(files) == 0 {
 		return fmt.Errorf("no supported dependency manifests found under %s", target)
 	}
-	return scanFiles(ctx, opts, target, files)
+	return scanFiles(ctx, opts, safeDir, files)
 }
 
 func scanFiles(ctx context.Context, opts *runtimeOpts, baseDir string, files []string) error {
@@ -483,7 +503,11 @@ func scanFiles(ctx context.Context, opts *runtimeOpts, baseDir string, files []s
 			displayPath = filepath.Base(relOrPath)
 		}
 
-		raw, err := readBoundedFile(fullPath, api.MaxManifestBytes)
+		safePath, err := resolveSafeInputPath(fullPath, opts.allowExternalPaths)
+		if err != nil {
+			return fmt.Errorf("validate %s: %w", displayPath, err)
+		}
+		raw, err := readBoundedFile(safePath, api.MaxManifestBytes)
 		if err != nil {
 			return fmt.Errorf("read %s: %w", displayPath, err)
 		}
@@ -615,21 +639,16 @@ func runUpload(ctx context.Context, opts *runtimeOpts, args []string, factory cl
 		pkgVer = "0.0.0"
 	}
 
-	filePath := fs.Arg(1)
-	f, err := os.Open(filePath)
+	safePath, err := resolveSafeInputPath(fs.Arg(1), opts.allowExternalPaths)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	info, err := f.Stat()
+	data, err := readBoundedFile(safePath, api.MaxArchiveBytes)
 	if err != nil {
 		return err
-	}
-	if info.Size() > api.MaxArchiveBytes {
-		return fmt.Errorf("archive exceeds %d MiB size limit", api.MaxArchiveBytes>>20)
 	}
 
-	rep, meta, err := opts.client.UploadArchive(ctx, eco, pkgName, pkgVer, filepath.Base(filePath), f)
+	rep, meta, err := opts.client.UploadArchive(ctx, eco, pkgName, pkgVer, filepath.Base(safePath), bytes.NewReader(data))
 	if err != nil {
 		return err
 	}
@@ -682,6 +701,9 @@ func runWatchlist(ctx context.Context, opts *runtimeOpts, args []string, factory
 		if !ok {
 			return fmt.Errorf("%w: ecosystem must be npm, pypi, maven, gem, golang, nuget, cargo, or composer", errUsage)
 		}
+		if _, wErr := api.ValidateWebhookURL(fs.Arg(2)); wErr != nil {
+			return fmt.Errorf("%w: %v", errUsage, wErr)
+		}
 		resp, err = opts.client.WatchlistAdd(ctx, eco, fs.Arg(1), fs.Arg(2))
 	case "delete":
 		if fs.NArg() != 1 {
@@ -707,15 +729,19 @@ func emitToOutput(opts *runtimeOpts, render func(io.Writer) error) error {
 	if opts.outPath == "" {
 		return render(opts.stdout)
 	}
+	safeOut, err := resolveSafeOutputPath(opts.outPath, opts.allowExternalPaths)
+	if err != nil {
+		return err
+	}
 	var buf strings.Builder
 	if err := render(&buf); err != nil {
 		return err
 	}
 	data := []byte(buf.String())
-	if err := os.WriteFile(opts.outPath, data, 0o644); err != nil {
+	if err := writeFileAtomic(safeOut, data, 0o644); err != nil {
 		return fmt.Errorf("write output file %s: %w", opts.outPath, err)
 	}
-	_, err := opts.stdout.Write(data)
+	_, err = opts.stdout.Write(data)
 	return err
 }
 
@@ -726,81 +752,33 @@ func requireKey(opts *runtimeOpts) error {
 	return nil
 }
 
-func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if info.Size() > maxBytes {
-		return nil, fmt.Errorf("file size %d exceeds %d byte limit", info.Size(), maxBytes)
-	}
-	return io.ReadAll(io.LimitReader(f, maxBytes+1))
-}
-
-func loadProjectConfig(path string) (projectConfig, error) {
+func loadProjectConfig(path string, allowExternal bool) (projectConfig, error) {
 	clean := strings.TrimSpace(path)
 	if clean == "" {
 		return projectConfig{}, nil
 	}
-	raw, err := os.ReadFile(clean)
-	if err != nil {
+	if _, err := os.Lstat(clean); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return projectConfig{}, nil
 		}
 		return projectConfig{}, err
 	}
-	var cfg projectConfig
-	if err := json.Unmarshal(raw, &cfg); err != nil {
+	safePath, err := resolveSafeInputPath(clean, allowExternal)
+	if err != nil {
 		return projectConfig{}, err
 	}
+	if !strings.EqualFold(filepath.Ext(safePath), ".json") {
+		return projectConfig{}, errors.New("project config file must use .json extension")
+	}
+	raw, err := readBoundedFile(safePath, 64<<10)
+	if err != nil {
+		return projectConfig{}, err
+	}
+	var cfg projectConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return projectConfig{}, errors.New("invalid JSON format in project config")
+	}
 	return cfg, nil
-}
-
-func credentialsPath() (string, error) {
-	cfgDir, err := os.UserConfigDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(cfgDir, "libsentra", "credentials.json"), nil
-}
-
-func loadCredentials() (credentialsFile, error) {
-	p, err := credentialsPath()
-	if err != nil {
-		return credentialsFile{}, err
-	}
-	raw, err := os.ReadFile(p)
-	if err != nil {
-		return credentialsFile{}, err
-	}
-	var c credentialsFile
-	if err := json.Unmarshal(raw, &c); err != nil {
-		return credentialsFile{}, err
-	}
-	return c, nil
-}
-
-func saveCredentials(c credentialsFile) (string, error) {
-	p, err := credentialsPath()
-	if err != nil {
-		return "", err
-	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-		return "", err
-	}
-	raw, err := json.MarshalIndent(c, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	if err := os.WriteFile(p, append(raw, '\n'), 0o600); err != nil {
-		return "", err
-	}
-	return p, nil
 }
 
 func normalizeEcosystem(raw string) (string, bool) {
@@ -858,12 +836,14 @@ Commands:
   version                           Print version information
 
 Global Flags:
-  --api URL        LibSentra API base URL (default https://libsentra.com)
-  --key KEY        LibSentra API key (or LIBSENTRA_API_KEY)
-  --fail-on LEVEL  Policy threshold: malicious (default), suspicious, or none
-  --format FMT     Output format: table (default), json, sarif, or markdown
-  --out FILE       Write rendered output to FILE in addition to stdout
-  --config FILE    Project config path (default .libsentra.json)
+  --api URL               LibSentra API base URL (default https://libsentra.com)
+  --key KEY               LibSentra API key (or LIBSENTRA_API_KEY)
+  --fail-on LEVEL         Policy threshold: malicious (default), suspicious, or none
+  --format FMT            Output format: table (default), json, sarif, or markdown
+  --out FILE              Write rendered output to FILE in addition to stdout
+  --config FILE           Project config path (default .libsentra.json)
+  --allow-external-paths  Allow file inputs/outputs outside working directory
+  --allow-private-api     Allow private/internal HTTPS API endpoints
 
 Exit Codes:
   0  Clean / policy gate passed
