@@ -1,0 +1,169 @@
+// Package policy evaluates scan, manifest, SARIF, and diff verdicts against CI/CD policy gates.
+package policy
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/xShuden/libsentra-cli/internal/api"
+)
+
+// Threshold controls which verdicts trigger a non-zero policy exit code.
+type Threshold string
+
+const (
+	ThresholdMalicious  Threshold = "malicious"
+	ThresholdSuspicious Threshold = "suspicious"
+	ThresholdNone       Threshold = "none"
+)
+
+// ParseThreshold normalizes and validates a --fail-on value.
+func ParseThreshold(raw string) (Threshold, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "malicious":
+		return ThresholdMalicious, nil
+	case "suspicious":
+		return ThresholdSuspicious, nil
+	case "none":
+		return ThresholdNone, nil
+	default:
+		return "", fmt.Errorf("invalid fail-on threshold %q (expected malicious, suspicious, or none)", raw)
+	}
+}
+
+// IgnoreSet stores canonical or raw PURLs excluded by project config.
+type IgnoreSet map[string]struct{}
+
+// NewIgnoreSet builds a case-normalized IgnoreSet.
+func NewIgnoreSet(purls []string) IgnoreSet {
+	out := make(IgnoreSet, len(purls))
+	for _, p := range purls {
+		if norm := normalizePURLKey(p); norm != "" {
+			out[norm] = struct{}{}
+		}
+	}
+	return out
+}
+
+func (s IgnoreSet) Contains(purl string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	_, ok := s[normalizePURLKey(purl)]
+	return ok
+}
+
+func normalizePURLKey(raw string) string {
+	return strings.ToLower(strings.TrimSpace(raw))
+}
+
+// CheckPackageReport reports whether a single package report violates threshold.
+func CheckPackageReport(rep *api.PackageReport, threshold Threshold, ignore IgnoreSet) bool {
+	if rep == nil || threshold == ThresholdNone || ignore.Contains(rep.PURL) {
+		return false
+	}
+	return exceedsVerdict(rep.Verdict, threshold)
+}
+
+// CheckLookup reports whether a lookup response violates threshold.
+func CheckLookup(res api.LookupResult, threshold Threshold, ignore IgnoreSet) bool {
+	if threshold == ThresholdNone || ignore.Contains(res.PURL) || res.Report == nil {
+		return false
+	}
+	return exceedsVerdict(res.Report.Verdict, threshold)
+}
+
+// CheckBatch reports whether a batch manifest scan violates threshold after applying ignore.
+func CheckBatch(res api.BatchScanResult, threshold Threshold, ignore IgnoreSet) bool {
+	if threshold == ThresholdNone {
+		return false
+	}
+	if len(res.Dependencies) == 0 {
+		if res.Summary.Malicious > 0 {
+			return true
+		}
+		if threshold == ThresholdSuspicious && res.Summary.Suspicious > 0 {
+			return true
+		}
+		return exceedsVerdict(res.Summary.HighestVerdict, threshold)
+	}
+	for _, dep := range res.Dependencies {
+		if ignore.Contains(dep.PURL) {
+			continue
+		}
+		if exceedsVerdict(dep.Verdict, threshold) {
+			return true
+		}
+	}
+	return false
+}
+
+// CheckDiff reports whether a version diff violates either escalation or threshold.
+func CheckDiff(diff api.DiffResult, failOnEscalation bool, threshold Threshold, ignore IgnoreSet) bool {
+	if ignore.Contains(diff.ToPURL) {
+		return false
+	}
+	if failOnEscalation && diff.VerdictEscalated {
+		return true
+	}
+	if threshold == ThresholdNone {
+		return false
+	}
+	return exceedsVerdict(diff.ToVerdict, threshold)
+}
+
+// CheckSARIF evaluates a raw SARIF 2.1.0 payload against threshold.
+func CheckSARIF(raw []byte, threshold Threshold, ignore IgnoreSet) bool {
+	if threshold == ThresholdNone || len(raw) == 0 {
+		return false
+	}
+	var doc struct {
+		Runs []struct {
+			Results []struct {
+				RuleID     string            `json:"ruleId"`
+				Level      string            `json:"level"`
+				Properties map[string]string `json:"properties"`
+			} `json:"results"`
+		} `json:"runs"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return false
+	}
+
+	var hasMalicious, hasSuspicious bool
+	for _, run := range doc.Runs {
+		for _, r := range run.Results {
+			if p := r.Properties["purl"]; p != "" && ignore.Contains(p) {
+				continue
+			}
+			pv := r.Properties["verdict"]
+			if strings.EqualFold(pv, "MALICIOUS") || strings.EqualFold(r.Level, "error") || r.RuleID == "libsentra/malicious-package" {
+				hasMalicious = true
+			}
+			if strings.EqualFold(pv, "SUSPICIOUS") || strings.EqualFold(r.Level, "warning") || r.RuleID == "libsentra/suspicious-package" {
+				hasSuspicious = true
+			}
+		}
+	}
+	switch threshold {
+	case ThresholdMalicious:
+		return hasMalicious
+	case ThresholdSuspicious:
+		return hasMalicious || hasSuspicious
+	default:
+		return false
+	}
+}
+
+func exceedsVerdict(v string, threshold Threshold) bool {
+	norm := strings.ToUpper(strings.TrimSpace(v))
+	switch threshold {
+	case ThresholdMalicious:
+		return norm == "MALICIOUS"
+	case ThresholdSuspicious:
+		return norm == "MALICIOUS" || norm == "SUSPICIOUS"
+	default:
+		return false
+	}
+}

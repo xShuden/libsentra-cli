@@ -1,0 +1,6 @@
+/bin/
+/dist/
+*.sarif
+/libsentra
+coverage.out
+.DS_Store

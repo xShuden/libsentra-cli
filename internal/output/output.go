@@ -1,0 +1,412 @@
+// Package output formats LibSentra responses for terminals, JSON consumers, SARIF scanners, and GitHub Step Summaries.
+package output
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/xShuden/libsentra-cli/internal/api"
+)
+
+// Format identifies a CLI output serialization format.
+type Format string
+
+const (
+	FormatTable    Format = "table"
+	FormatJSON     Format = "json"
+	FormatSARIF    Format = "sarif"
+	FormatMarkdown Format = "markdown"
+)
+
+// ParseFormat normalizes and validates --format.
+func ParseFormat(raw string) (Format, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "table":
+		return FormatTable, nil
+	case "json":
+		return FormatJSON, nil
+	case "sarif":
+		return FormatSARIF, nil
+	case "markdown", "md":
+		return FormatMarkdown, nil
+	default:
+		return "", fmt.Errorf("invalid format %q (expected table, json, sarif, or markdown)", raw)
+	}
+}
+
+// HumanVerdict converts API verdict values into readable labels.
+func HumanVerdict(v string) string {
+	switch strings.ToUpper(strings.TrimSpace(v)) {
+	case "NO_MALWARE_DETECTED":
+		return "Clean"
+	case "SUSPICIOUS":
+		return "Suspicious"
+	case "MALICIOUS":
+		return "Malicious"
+	case "INCONCLUSIVE":
+		return "Inconclusive"
+	case "ERROR":
+		return "Error"
+	case "":
+		return "Pending"
+	default:
+		return v
+	}
+}
+
+// WriteRawJSON writes valid JSON terminated with a newline.
+func WriteRawJSON(w io.Writer, raw []byte) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		trimmed = []byte("{}")
+	}
+	if _, err := w.Write(trimmed); err != nil {
+		return err
+	}
+	_, err := w.Write([]byte("\n"))
+	return err
+}
+
+// MergeSARIF combines multiple raw SARIF 2.1.0 documents into one log.
+func MergeSARIF(docs [][]byte) ([]byte, error) {
+	if len(docs) == 1 {
+		var pretty bytes.Buffer
+		if err := json.Indent(&pretty, docs[0], "", "  "); err == nil {
+			pretty.WriteByte('\n')
+			return pretty.Bytes(), nil
+		}
+		return append(bytes.TrimSpace(docs[0]), '\n'), nil
+	}
+
+	type sarifContainer struct {
+		Schema  string            `json:"$schema"`
+		Version string            `json:"version"`
+		Runs    []json.RawMessage `json:"runs"`
+	}
+	merged := sarifContainer{
+		Schema:  "https://json.schemastore.org/sarif-2.1.0.json",
+		Version: "2.1.0",
+		Runs:    make([]json.RawMessage, 0, len(docs)),
+	}
+	for _, raw := range docs {
+		var doc sarifContainer
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			return nil, fmt.Errorf("parse SARIF document: %w", err)
+		}
+		if doc.Schema != "" {
+			merged.Schema = doc.Schema
+		}
+		if doc.Version != "" {
+			merged.Version = doc.Version
+		}
+		merged.Runs = append(merged.Runs, doc.Runs...)
+	}
+	b, err := json.MarshalIndent(merged, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(b, '\n'), nil
+}
+
+// RenderAccountProfile renders /api/v1/auth/me output.
+func RenderAccountProfile(w io.Writer, prof api.AccountProfile, format Format, raw []byte, rl api.RateLimit) error {
+	if format == FormatJSON {
+		return WriteRawJSON(w, raw)
+	}
+	if format == FormatMarkdown {
+		_, err := fmt.Fprintf(w, "### LibSentra Account\n- **Email:** `%s`\n- **Plan:** `%s`\n- **Daily Quota:** `%d`\n- **Verified:** `%t`\n",
+			prof.Email, prof.Plan, prof.DailyQuota, prof.EmailVerified)
+		return err
+	}
+	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
+	fmt.Fprintf(tw, "ACCOUNT\tPLAN\tDAILY QUOTA\tVERIFIED\n")
+	fmt.Fprintf(tw, "%s\t%s\t%d\t%t\n", prof.Email, prof.Plan, prof.DailyQuota, prof.EmailVerified)
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	writeRateLimitLine(w, rl)
+	return nil
+}
+
+// RenderPackageReport renders a lookup or single scan report.
+func RenderPackageReport(w io.Writer, status, purl string, queued bool, rep *api.PackageReport, format Format, raw []byte, rl api.RateLimit) error {
+	if format == FormatJSON {
+		return WriteRawJSON(w, raw)
+	}
+
+	verdictLabel := "Pending"
+	policyLabel := "-"
+	coverageLabel := "-"
+	var findings []api.ReportFinding
+	if rep != nil {
+		verdictLabel = HumanVerdict(rep.Verdict)
+		if rep.PolicyDecision != "" {
+			policyLabel = rep.PolicyDecision
+		}
+		if rep.Coverage != "" {
+			coverageLabel = rep.Coverage
+		}
+		findings = rep.Evidence
+	} else if status == "not_analyzed" {
+		if queued {
+			verdictLabel = "Queued for Analysis"
+		} else {
+			verdictLabel = "Not Analyzed"
+		}
+	}
+
+	if format == FormatMarkdown {
+		fmt.Fprintf(w, "### LibSentra Package Report: `%s`\n", purl)
+		fmt.Fprintf(w, "- **Verdict:** %s\n- **Policy:** %s\n- **Coverage:** %s\n- **Findings:** %d\n",
+			verdictLabel, policyLabel, coverageLabel, len(findings))
+		if len(findings) > 0 {
+			fmt.Fprintln(w, "\n| Severity | Location | Description |")
+			fmt.Fprintln(w, "|---|---|---|")
+			for _, f := range findings {
+				loc := "-"
+				if f.Scope != nil && f.Scope.VirtualPath != "" {
+					loc = f.Scope.VirtualPath
+					if f.Scope.Line > 0 {
+						loc = fmt.Sprintf("%s:%d", loc, f.Scope.Line)
+					}
+				}
+				fmt.Fprintf(w, "| %s | `%s` | %s |\n", f.Severity, escapeMD(loc), escapeMD(f.Description))
+			}
+		}
+		return nil
+	}
+
+	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
+	fmt.Fprintf(tw, "PACKAGE\tVERDICT\tPOLICY\tCOVERAGE\tFINDINGS\n")
+	fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\n", purl, verdictLabel, policyLabel, coverageLabel, len(findings))
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	if len(findings) > 0 {
+		fmt.Fprintln(w)
+		ftw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
+		fmt.Fprintf(ftw, "SEVERITY\tLOCATION\tDESCRIPTION\n")
+		for _, f := range findings {
+			loc := "-"
+			if f.Scope != nil && f.Scope.VirtualPath != "" {
+				loc = f.Scope.VirtualPath
+				if f.Scope.Line > 0 {
+					loc = fmt.Sprintf("%s:%d", loc, f.Scope.Line)
+				}
+			}
+			fmt.Fprintf(ftw, "%s\t%s\t%s\n", strings.ToUpper(f.Severity), loc, f.Description)
+		}
+		if err := ftw.Flush(); err != nil {
+			return err
+		}
+	}
+	writeRateLimitLine(w, rl)
+	return nil
+}
+
+// BatchReportItem pairs a discovered file path with its decoded scan response.
+type BatchReportItem struct {
+	Path   string              `json:"path"`
+	Result api.BatchScanResult `json:"result"`
+	Raw    json.RawMessage     `json:"-"`
+}
+
+// RenderBatchReports renders one or more batch manifest results in table, json, or markdown.
+func RenderBatchReports(w io.Writer, items []BatchReportItem, format Format, rl api.RateLimit) error {
+	if format == FormatJSON {
+		if len(items) == 1 && len(items[0].Raw) > 0 {
+			return WriteRawJSON(w, items[0].Raw)
+		}
+		bundle := struct {
+			GeneratedAt time.Time        `json:"generated_at"`
+			Summary     api.BatchSummary `json:"summary"`
+			Manifests   []struct {
+				Path   string              `json:"path"`
+				Result api.BatchScanResult `json:"result"`
+			} `json:"manifests"`
+		}{
+			GeneratedAt: time.Now().UTC(),
+		}
+		for _, item := range items {
+			bundle.Summary.TotalDependencies += item.Result.Summary.TotalDependencies
+			bundle.Summary.Analyzed += item.Result.Summary.Analyzed
+			bundle.Summary.NotAnalyzed += item.Result.Summary.NotAnalyzed
+			bundle.Summary.QueuedForBacklog += item.Result.Summary.QueuedForBacklog
+			bundle.Summary.Clean += item.Result.Summary.Clean
+			bundle.Summary.Suspicious += item.Result.Summary.Suspicious
+			bundle.Summary.Malicious += item.Result.Summary.Malicious
+			bundle.Summary.Inconclusive += item.Result.Summary.Inconclusive
+			bundle.Summary.Error += item.Result.Summary.Error
+			bundle.Manifests = append(bundle.Manifests, struct {
+				Path   string              `json:"path"`
+				Result api.BatchScanResult `json:"result"`
+			}{Path: item.Path, Result: item.Result})
+		}
+		bundle.Summary.OverallPolicy = overallPolicyFromSummary(bundle.Summary)
+		b, err := json.MarshalIndent(bundle, "", "  ")
+		if err != nil {
+			return err
+		}
+		return WriteRawJSON(w, b)
+	}
+
+	var totDeps, totClean, totSusp, totMal, totInc, totErr, totPending int
+	for _, item := range items {
+		s := item.Result.Summary
+		totDeps += s.TotalDependencies
+		totClean += s.Clean
+		totSusp += s.Suspicious
+		totMal += s.Malicious
+		totInc += s.Inconclusive
+		totErr += s.Error
+		totPending += s.NotAnalyzed
+	}
+
+	if format == FormatMarkdown {
+		fmt.Fprintln(w, "### LibSentra Supply-Chain Scan Summary")
+		fmt.Fprintln(w)
+		fmt.Fprintf(w, "- **Manifests scanned:** %d\n- **Dependencies:** %d (%d clean, %d suspicious, %d malicious, %d pending)\n\n",
+			len(items), totDeps, totClean, totSusp, totMal, totPending)
+		fmt.Fprintln(w, "| Manifest | Dependencies | Clean | Suspicious | Malicious | Pending | Policy |")
+		fmt.Fprintln(w, "|---|---:|---:|---:|---:|---:|---|")
+		for _, item := range items {
+			s := item.Result.Summary
+			fmt.Fprintf(w, "| `%s` | %d | %d | %d | %d | %d | %s |\n",
+				escapeMD(item.Path), s.TotalDependencies, s.Clean, s.Suspicious, s.Malicious, s.NotAnalyzed, s.OverallPolicy)
+		}
+		var flaggedRows []string
+		for _, item := range items {
+			for _, dep := range item.Result.Dependencies {
+				v := strings.ToUpper(strings.TrimSpace(dep.Verdict))
+				if v == "MALICIOUS" || v == "SUSPICIOUS" || v == "ERROR" || v == "INCONCLUSIVE" {
+					summary := "-"
+					if len(dep.Findings) > 0 {
+						summary = dep.Findings[0].Description
+					}
+					flaggedRows = append(flaggedRows, fmt.Sprintf("| `%s` | `%s` | %s | %s | %s |",
+						escapeMD(item.Path), escapeMD(dep.PURL), HumanVerdict(v), dep.PolicyDecision, escapeMD(summary)))
+				}
+			}
+		}
+		if len(flaggedRows) > 0 {
+			fmt.Fprintln(w, "\n#### Flagged Dependencies")
+			fmt.Fprintln(w, "| Manifest | Package | Verdict | Policy | Top Finding |")
+			fmt.Fprintln(w, "|---|---|---|---|---|")
+			for _, row := range flaggedRows {
+				fmt.Fprintln(w, row)
+			}
+		}
+		return nil
+	}
+
+	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
+	fmt.Fprintf(tw, "MANIFEST\tDEPS\tCLEAN\tSUSPICIOUS\tMALICIOUS\tPENDING\tPOLICY\n")
+	for _, item := range items {
+		s := item.Result.Summary
+		fmt.Fprintf(tw, "%s\t%d\t%d\t%d\t%d\t%d\t%s\n",
+			item.Path, s.TotalDependencies, s.Clean, s.Suspicious, s.Malicious, s.NotAnalyzed, s.OverallPolicy)
+	}
+	if len(items) > 1 {
+		fmt.Fprintf(tw, "TOTAL (%d)\t%d\t%d\t%d\t%d\t%d\t%s\n",
+			len(items), totDeps, totClean, totSusp, totMal, totPending,
+			overallPolicyFromCounts(totMal, totSusp, totInc, totErr))
+	}
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+
+	var anyFlagged bool
+	for _, item := range items {
+		for _, dep := range item.Result.Dependencies {
+			v := strings.ToUpper(strings.TrimSpace(dep.Verdict))
+			if v == "MALICIOUS" || v == "SUSPICIOUS" || v == "ERROR" || v == "INCONCLUSIVE" {
+				if !anyFlagged {
+					fmt.Fprintln(w)
+					anyFlagged = true
+				}
+				top := "-"
+				if len(dep.Findings) > 0 {
+					top = dep.Findings[0].Description
+				}
+				fmt.Fprintf(w, "  [%s] %s (%s): %s\n", HumanVerdict(v), dep.PURL, item.Path, top)
+			}
+		}
+	}
+	writeRateLimitLine(w, rl)
+	return nil
+}
+
+// RenderDiff renders GET /api/v1/diff output.
+func RenderDiff(w io.Writer, d api.DiffResult, format Format, raw []byte, rl api.RateLimit) error {
+	if format == FormatJSON {
+		return WriteRawJSON(w, raw)
+	}
+	if format == FormatMarkdown {
+		fmt.Fprintf(w, "### LibSentra Version Diff\n- **From:** `%s` (%s)\n- **To:** `%s` (%s)\n- **Verdict Escalated:** `%t`\n- **Summary:** %s\n",
+			d.FromPURL, HumanVerdict(d.FromVerdict), d.ToPURL, HumanVerdict(d.ToVerdict), d.VerdictEscalated, d.Summary)
+		if len(d.AddedFindings) > 0 {
+			fmt.Fprintln(w, "\n| Layer | Severity | Location | Added Finding |")
+			fmt.Fprintln(w, "|---|---|---|---|")
+			for _, f := range d.AddedFindings {
+				fmt.Fprintf(w, "| %s | %s | `%s` | %s |\n", escapeMD(f.CheckLayer), escapeMD(f.Severity), escapeMD(f.Location), escapeMD(f.Description))
+			}
+		}
+		return nil
+	}
+
+	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
+	fmt.Fprintf(tw, "FROM\tTO\tSTATUS\tESCALATED\tADDED\tREMOVED\n")
+	fmt.Fprintf(tw, "%s (%s)\t%s (%s)\t%s\t%t\t%d\t%d\n",
+		d.FromPURL, HumanVerdict(d.FromVerdict),
+		d.ToPURL, HumanVerdict(d.ToVerdict),
+		d.Status, d.VerdictEscalated, len(d.AddedFindings), len(d.RemovedFindings),
+	)
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	if d.Summary != "" {
+		fmt.Fprintf(w, "Summary: %s\n", d.Summary)
+	}
+	for _, f := range d.AddedFindings {
+		loc := f.Location
+		if loc == "" {
+			loc = "-"
+		}
+		fmt.Fprintf(w, "  + [%s] %s (%s): %s\n", strings.ToUpper(f.Severity), f.CheckLayer, loc, f.Description)
+	}
+	writeRateLimitLine(w, rl)
+	return nil
+}
+
+func overallPolicyFromSummary(s api.BatchSummary) string {
+	return overallPolicyFromCounts(s.Malicious, s.Suspicious, s.Inconclusive, s.Error)
+}
+
+func overallPolicyFromCounts(mal, susp, inc, errCnt int) string {
+	switch {
+	case mal > 0:
+		return "BLOCK"
+	case susp > 0 || inc > 0 || errCnt > 0:
+		return "REVIEW"
+	default:
+		return "ALLOW"
+	}
+}
+
+func writeRateLimitLine(w io.Writer, rl api.RateLimit) {
+	if !rl.Present {
+		return
+	}
+	fmt.Fprintf(w, "Quota: %d/%d remaining today\n", rl.Remaining, rl.Limit)
+}
+
+func escapeMD(s string) string {
+	r := strings.ReplaceAll(s, "|", "\\|")
+	r = strings.ReplaceAll(r, "\n", " ")
+	return strings.TrimSpace(r)
+}

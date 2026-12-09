@@ -1,0 +1,141 @@
+# libsentra-cli
+
+Official command-line client and GitHub Action for [LibSentra](https://libsentra.com) — explainable package threat analysis across major open-source ecosystems (including **npm, PyPI, Maven, RubyGems, Go, NuGet, Cargo, and Composer**).
+
+- **Zero third-party dependencies:** built exclusively with Go's standard library.
+- **Multi-manifest auto-discovery:** scans `package-lock.json`, `requirements.txt`, `pom.xml`, `Gemfile.lock`, `go.mod`, `go.sum`, `packages.lock.json`, `*.csproj`, `Cargo.lock`, and `composer.lock`.
+- **CI/CD ready:** outputs `table`, `json`, `sarif` (2.1.0), and `markdown`, with distinct exit codes (`0` clean, `3` policy failed, `4` auth/quota).
+
+---
+
+## Installation
+
+### Quick Install (macOS / Linux, SHA256-verified)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/xShuden/libsentra-cli/main/scripts/install.sh | sh
+```
+
+### Build with Go
+
+```sh
+go install github.com/xShuden/libsentra-cli/cmd/libsentra@latest
+```
+
+### Container
+
+```sh
+docker build -t libsentra-cli .
+docker run --rm -e LIBSENTRA_API_KEY -v "$PWD:/work:ro" -w /work libsentra-cli scan .
+```
+
+---
+
+## Authentication
+
+All API operations require a verified LibSentra account and API key (`https://libsentra.com/account`).
+
+```sh
+libsentra auth login --key "$LIBSENTRA_API_KEY"
+libsentra auth status
+libsentra auth logout
+```
+
+Credentials are stored locally at `~/.config/libsentra/credentials.json` (`0600`). In CI/CD, pass `LIBSENTRA_API_KEY` via environment variables or repository secrets.
+
+---
+
+## Usage
+
+```sh
+# Auto-discover and scan all dependency manifests in the repository
+libsentra scan .
+
+# Scan a single lockfile and export SARIF 2.1.0
+libsentra scan --format sarif --out libsentra.sarif package-lock.json
+
+# Fail CI on suspicious or malicious verdicts
+libsentra scan --fail-on suspicious requirements.txt
+
+# Check a single package PURL
+libsentra scan pkg:npm/lodash@4.17.21
+libsentra lookup pkg:pypi/requests@2.32.3
+
+# Compare two package versions and fail if verdict escalated
+libsentra diff --fail-on-escalation pkg:npm/is-odd@3.0.0 pkg:npm/is-odd@3.0.1
+
+# Analyze a private package archive (npm, pypi, maven, gem, golang, nuget, cargo, composer)
+libsentra upload npm ./dist/internal-pkg-1.0.0.tgz --name internal-pkg --version 1.0.0
+
+# Manage release watchlists
+libsentra watchlist list
+libsentra watchlist add npm express https://hooks.example.com/libsentra
+libsentra watchlist alerts
+```
+
+---
+
+## GitHub Actions Integration
+
+Use the composite action directly in your workflow:
+
+```yaml
+name: LibSentra Security Scan
+
+on:
+  pull_request:
+  push:
+    branches: ["main"]
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  supply-chain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Scan dependencies with LibSentra
+        uses: xShuden/libsentra-cli@v0.1.0
+        with:
+          api-key: ${{ secrets.LIBSENTRA_API_KEY }}
+          path: "."
+          fail-on: "malicious"
+          sarif-file: "libsentra.sarif"
+
+      - name: Upload SARIF to GitHub Code Scanning
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: "libsentra.sarif"
+```
+
+---
+
+## Project Configuration (`.libsentra.json`)
+
+Optional client-side configuration in your repository root:
+
+```json
+{
+  "fail_on": "malicious",
+  "exclude_paths": ["examples/**", "fixtures"],
+  "ignore_purls": ["pkg:pypi/noisy-pkg@1.0.0"]
+}
+```
+
+Precedence: CLI flags > environment variables (`LIBSENTRA_API_KEY`, `LIBSENTRA_API_URL`, `LIBSENTRA_FAIL_ON`, `LIBSENTRA_FORMAT`) > `.libsentra.json` > `~/.config/libsentra/credentials.json`.
+
+---
+
+## Exit Codes
+
+| Code | Meaning |
+|---:|---|
+| `0` | Clean / policy gate passed |
+| `1` | Network or server error |
+| `2` | Invalid arguments or usage |
+| `3` | Policy gate failed (`--fail-on` or `--fail-on-escalation`) |
+| `4` | Authentication, plan permission, or daily quota error (`401`/`403`/`429`) |
