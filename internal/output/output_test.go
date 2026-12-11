@@ -105,3 +105,63 @@ func TestTerminalAndMarkdownSanitization(t *testing.T) {
 		t.Fatalf("markdown output must neutralize HTML/backslashes/ANSI:\n%s", md.String())
 	}
 }
+
+func TestMergeCycloneDXAndHashMismatchRender(t *testing.T) {
+	f, err := ParseFormat("cyclonedx")
+	if err != nil || f != FormatCycloneDX {
+		t.Fatalf("ParseFormat(cyclonedx) = (%q, %v)", f, err)
+	}
+	f2, err := ParseFormat("cdx")
+	if err != nil || f2 != FormatCycloneDX {
+		t.Fatalf("ParseFormat(cdx) = (%q, %v)", f2, err)
+	}
+
+	doc1 := []byte(`{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"bom-ref":"pkg:npm/lodash@4.17.21","purl":"pkg:npm/lodash@4.17.21","name":"lodash"}],"vulnerabilities":[{"id":"LIBSENTRA-1"}]}`)
+	doc2 := []byte(`{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"bom-ref":"pkg:npm/lodash@4.17.21","purl":"pkg:npm/lodash@4.17.21","name":"lodash"},{"bom-ref":"pkg:pypi/requests@2.32.3","purl":"pkg:pypi/requests@2.32.3","name":"requests"}],"vulnerabilities":[{"id":"LIBSENTRA-1"},{"id":"LIBSENTRA-2"}]}`)
+	merged, err := MergeCycloneDX([][]byte{doc1, doc2})
+	if err != nil {
+		t.Fatalf("MergeCycloneDX failed: %v", err)
+	}
+	var out struct {
+		Components      []json.RawMessage `json:"components"`
+		Vulnerabilities []json.RawMessage `json:"vulnerabilities"`
+	}
+	if err := json.Unmarshal(merged, &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Components) != 2 || len(out.Vulnerabilities) != 2 {
+		t.Fatalf("unexpected merged counts: comps=%d vulns=%d", len(out.Components), len(out.Vulnerabilities))
+	}
+
+	items := []BatchReportItem{
+		{
+			Path: "bom.json",
+			Result: api.BatchScanResult{
+				Summary: api.BatchSummary{
+					TotalDependencies: 1,
+					Analyzed:          1,
+					Clean:             1,
+					HashMismatches:    1,
+					OverallPolicy:     "REVIEW",
+				},
+				Dependencies: []api.DependencyResult{
+					{
+						PURL:           "pkg:pypi/requests@2.32.3",
+						Verdict:        "NO_MALWARE_DETECTED",
+						PolicyDecision: "ALLOW",
+						HashStatus:     "mismatch",
+						Findings:       []api.DependencyFinding{{Severity: "high", Description: "SBOM SHA-256 mismatch"}},
+					},
+				},
+				AIComponents: []api.AIComponentSummary{{Name: "model.pt", Type: "machine-learning-model"}},
+			},
+		},
+	}
+	var tb bytes.Buffer
+	if err := RenderBatchReports(&tb, items, FormatTable, api.RateLimit{}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(tb.String(), "[Hash Mismatch]") || !strings.Contains(tb.String(), "AI / ML components in SBOM: 1") {
+		t.Fatalf("unexpected table output:\n%s", tb.String())
+	}
+}

@@ -50,3 +50,34 @@ func TestCheckDiffAndSARIF(t *testing.T) {
 		t.Fatal("expected ignored SARIF result to pass")
 	}
 }
+
+func TestCheckCycloneDXAndHashMismatch(t *testing.T) {
+	cdxExploitable := []byte(`{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"bom-ref":"pkg:npm/evil@1.0.0","purl":"pkg:npm/evil@1.0.0","properties":[{"name":"libsentra:verdict","value":"MALICIOUS"}]}],"vulnerabilities":[{"id":"LIBSENTRA-1","analysis":{"state":"exploitable"},"affects":[{"ref":"pkg:npm/evil@1.0.0"}]}]}`)
+	if !CheckCycloneDX(cdxExploitable, ThresholdMalicious, nil) {
+		t.Fatal("expected CheckCycloneDX to fail on exploitable/MALICIOUS")
+	}
+	if CheckCycloneDX(cdxExploitable, ThresholdMalicious, NewIgnoreSet([]string{"pkg:npm/evil@1.0.0"})) {
+		t.Fatal("expected ignored PURL to pass CheckCycloneDX")
+	}
+
+	cdxMismatch := []byte(`{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"bom-ref":"pkg:pypi/requests@2.32.3","purl":"pkg:pypi/requests@2.32.3","properties":[{"name":"libsentra:verdict","value":"NO_MALWARE_DETECTED"},{"name":"libsentra:hash_status","value":"mismatch"}]}]}`)
+	if CheckCycloneDX(cdxMismatch, ThresholdMalicious, nil) {
+		t.Fatal("malicious threshold must not fail on hash mismatch alone")
+	}
+	if !CheckCycloneDX(cdxMismatch, ThresholdSuspicious, nil) {
+		t.Fatal("suspicious threshold must fail on CycloneDX hash mismatch")
+	}
+
+	batchMismatch := api.BatchScanResult{
+		Summary: api.BatchSummary{HashMismatches: 1},
+		Dependencies: []api.DependencyResult{
+			{PURL: "pkg:pypi/requests@2.32.3", Verdict: "NO_MALWARE_DETECTED", HashStatus: "mismatch"},
+		},
+	}
+	if CheckBatch(batchMismatch, ThresholdMalicious, nil) {
+		t.Fatal("malicious threshold should allow hash mismatch only")
+	}
+	if !CheckBatch(batchMismatch, ThresholdSuspicious, nil) {
+		t.Fatal("suspicious threshold must fail batch on hash mismatch")
+	}
+}

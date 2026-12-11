@@ -7,8 +7,8 @@
 Official command-line client and GitHub Action for [LibSentra](https://libsentra.com) — explainable package threat analysis across major open-source ecosystems (including **npm, PyPI, Maven, RubyGems, Go, NuGet, Cargo, Composer, and Pub**).
 
 - **Zero third-party dependencies:** built exclusively with Go's standard library.
-- **Multi-manifest auto-discovery:** scans `package-lock.json`, `requirements.txt`, `pom.xml`, `Gemfile.lock`, `go.mod`, `go.sum`, `packages.lock.json`, `*.csproj`, `Cargo.lock`, `composer.lock`, and `pubspec.lock`.
-- **CI/CD ready:** outputs `table`, `json`, `sarif` (2.1.0), and `markdown`, with distinct exit codes (`0` clean, `3` policy failed, `4` auth/quota).
+- **Multi-manifest & SBOM/AIBOM auto-discovery:** scans `package-lock.json`, `requirements.txt`, `pom.xml`, `Gemfile.lock`, `go.mod`, `go.sum`, `packages.lock.json`, `*.csproj`, `Cargo.lock`, `composer.lock`, `pubspec.lock`, and CycloneDX/SPDX SBOMs (`bom.json`, `sbom.json`, `aibom.json`, `mlbom.json`, `*.cdx.json`, `*.spdx.json`).
+- **CI/CD ready:** outputs `table`, `json`, `sarif` (2.1.0), `cyclonedx` (1.6 VEX), and `markdown`, with distinct exit codes (`0` clean, `3` policy failed, `4` auth/quota).
 
 ---
 
@@ -64,6 +64,9 @@ libsentra scan .
 # Scan a single lockfile and export SARIF 2.1.0
 libsentra scan --format sarif --out libsentra.sarif package-lock.json
 
+# Scan a CycloneDX / SPDX SBOM or AIBOM and export threat-enriched CycloneDX 1.6 VEX
+libsentra scan --format cyclonedx --out libsentra.cdx.json bom.json
+
 # Fail CI on suspicious or malicious verdicts
 libsentra scan --fail-on suspicious requirements.txt
 
@@ -108,7 +111,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Scan dependencies with LibSentra
-        uses: xShuden/libsentra-cli@v0.1.4
+        uses: xShuden/libsentra-cli@v0.1.5
         with:
           api-key: ${{ secrets.LIBSENTRA_API_KEY }}
           path: "."
@@ -131,7 +134,7 @@ Scan modified dependency manifests and lockfiles before committing with [pre-com
 ```yaml
 repos:
   - repo: https://github.com/xShuden/libsentra-cli
-    rev: v0.1.4
+    rev: v0.1.5
     hooks:
       - id: libsentra-scan
 ```

@@ -290,3 +290,45 @@ func TestUsageErrorsPrintedToStderr(t *testing.T) {
 		t.Fatalf("bare errUsage: code=%d, err=%q", code, errBuf.String())
 	}
 }
+
+func TestScanSBOMCycloneDXOutputAndPolicy(t *testing.T) {
+	ws := t.TempDir()
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(ws); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+
+	bomPath := filepath.Join(ws, "bom.json")
+	if err := os.WriteFile(bomPath, []byte(`{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"type":"library","name":"evil","version":"1.0.0","purl":"pkg:npm/evil@1.0.0"}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotFormat string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/batch/manifest" {
+			gotFormat = r.URL.Query().Get("format")
+			w.Header().Set("Content-Type", "application/vnd.cyclonedx+json")
+			_, _ = w.Write([]byte(`{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"bom-ref":"pkg:npm/evil@1.0.0","purl":"pkg:npm/evil@1.0.0","properties":[{"name":"libsentra:verdict","value":"MALICIOUS"}]}],"vulnerabilities":[{"id":"LIBSENTRA-1","analysis":{"state":"exploitable"},"affects":[{"ref":"pkg:npm/evil@1.0.0"}]}]}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	var out, errBuf bytes.Buffer
+	code := runWithFactory([]string{"scan", "--key", "ls_live_test", "--format", "cyclonedx", "--out", "out.cdx.json", "bom.json"}, BuildInfo{Version: "1.0.0"}, strings.NewReader(""), &out, &errBuf, testFactory(srv.URL))
+	if code != ExitPolicyFailed {
+		t.Fatalf("expected ExitPolicyFailed (3), got %d (out=%s err=%s)", code, out.String(), errBuf.String())
+	}
+	if gotFormat != "cyclonedx" {
+		t.Fatalf("API format query = %q, want cyclonedx", gotFormat)
+	}
+	written, err := os.ReadFile(filepath.Join(ws, "out.cdx.json"))
+	if err != nil || !strings.Contains(string(written), `"bomFormat": "CycloneDX"`) {
+		t.Fatalf("expected CycloneDX output file, err=%v content=%s", err, written)
+	}
+}

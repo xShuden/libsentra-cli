@@ -16,6 +16,9 @@ func TestFindManifestsSkipsIgnoredAndAppliesExcludes(t *testing.T) {
 		"rust/Cargo.lock",
 		"php/composer.lock",
 		"dart/pubspec.lock",
+		"bom.json",
+		"sbom/app.cdx.json",
+		"sbom/service.spdx.json",
 		"dotnet/App.csproj",
 		"node_modules/evil/package-lock.json",
 		"vendor/cache/composer.lock",
@@ -40,11 +43,14 @@ func TestFindManifestsSkipsIgnoredAndAppliesExcludes(t *testing.T) {
 	want := []string{
 		"backend/requirements-dev.txt",
 		"backend/requirements.txt",
+		"bom.json",
 		"dart/pubspec.lock",
 		"dotnet/App.csproj",
 		"package-lock.json",
 		"php/composer.lock",
 		"rust/Cargo.lock",
+		"sbom/app.cdx.json",
+		"sbom/service.spdx.json",
 	}
 	// Note: examples/demo/go.mod has examples/demo relative path; verify prefix exclusion too.
 	got2, err := FindManifests(root, []string{"examples"})

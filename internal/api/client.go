@@ -352,6 +352,10 @@ type DependencyResult struct {
 	Coverage         string              `json:"coverage,omitempty"`
 	ConfidenceBand   string              `json:"confidence_band,omitempty"`
 	PolicyDecision   string              `json:"policy_decision,omitempty"`
+	ArchiveSHA256    string              `json:"archive_sha256,omitempty"`
+	ExpectedSHA256   string              `json:"expected_sha256,omitempty"`
+	HashStatus       string              `json:"hash_status,omitempty"`
+	SupplyChainTags  []string            `json:"supply_chain_tags,omitempty"`
 	EvidenceCount    int                 `json:"evidence_count"`
 	Findings         []DependencyFinding `json:"findings,omitempty"`
 }
@@ -367,21 +371,36 @@ type BatchSummary struct {
 	Malicious         int    `json:"malicious"`
 	Inconclusive      int    `json:"inconclusive"`
 	Error             int    `json:"error"`
+	HashVerified      int    `json:"hash_verified,omitempty"`
+	HashMismatches    int    `json:"hash_mismatches,omitempty"`
 	HighestVerdict    string `json:"highest_verdict,omitempty"`
 	OverallPolicy     string `json:"overall_policy"`
 }
 
+// AIComponentSummary models an AI model or dataset entry extracted from an SBOM/AIBOM.
+type AIComponentSummary struct {
+	Name        string `json:"name"`
+	Version     string `json:"version,omitempty"`
+	Type        string `json:"type"`
+	PURL        string `json:"purl,omitempty"`
+	SHA256      string `json:"sha256,omitempty"`
+	ModelFormat string `json:"model_format,omitempty"`
+	RiskHint    string `json:"risk_hint,omitempty"`
+}
+
 // BatchScanResult models POST /api/v1/batch/manifest?format=json.
 type BatchScanResult struct {
-	SchemaVersion string             `json:"schema_version"`
-	GeneratedAt   time.Time          `json:"generated_at"`
-	Filename      string             `json:"filename"`
-	ManifestType  string             `json:"manifest_type"`
-	Authenticated bool               `json:"authenticated"`
-	SkippedLines  int                `json:"skipped_lines,omitempty"`
-	Truncated     bool               `json:"truncated,omitempty"`
-	Summary       BatchSummary       `json:"summary"`
-	Dependencies  []DependencyResult `json:"dependencies"`
+	SchemaVersion string               `json:"schema_version"`
+	GeneratedAt   time.Time            `json:"generated_at"`
+	Filename      string               `json:"filename"`
+	ManifestType  string               `json:"manifest_type"`
+	SBOMFormat    string               `json:"sbom_format,omitempty"`
+	Authenticated bool                 `json:"authenticated"`
+	SkippedLines  int                  `json:"skipped_lines,omitempty"`
+	Truncated     bool                 `json:"truncated,omitempty"`
+	Summary       BatchSummary         `json:"summary"`
+	Dependencies  []DependencyResult   `json:"dependencies"`
+	AIComponents  []AIComponentSummary `json:"ai_components,omitempty"`
 }
 
 // DiffFinding models an added or removed finding in GET /api/v1/diff.
@@ -468,13 +487,18 @@ func (c *Client) Scan(ctx context.Context, purl string) (PackageReport, Response
 	return rep, resp, nil
 }
 
-// ScanManifest calls POST /api/v1/batch/manifest?filename=...&format=json|sarif.
+// ScanManifest calls POST /api/v1/batch/manifest?filename=...&format=json|sarif|cyclonedx.
 func (c *Client) ScanManifest(ctx context.Context, filename string, format string, body []byte) (Response, error) {
 	if int64(len(body)) > MaxManifestBytes {
 		return Response{}, fmt.Errorf("manifest %q exceeds %d MiB limit", filename, MaxManifestBytes>>20)
 	}
 	fmtParam := strings.ToLower(strings.TrimSpace(format))
-	if fmtParam != "sarif" {
+	switch fmtParam {
+	case "sarif":
+		fmtParam = "sarif"
+	case "cyclonedx", "cdx", "cyclonedx-json":
+		fmtParam = "cyclonedx"
+	default:
 		fmtParam = "json"
 	}
 	path := fmt.Sprintf("/api/v1/batch/manifest?filename=%s&format=%s",

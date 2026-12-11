@@ -83,7 +83,7 @@ func CheckBatch(res api.BatchScanResult, threshold Threshold, ignore IgnoreSet) 
 		if res.Summary.Malicious > 0 {
 			return true
 		}
-		if threshold == ThresholdSuspicious && res.Summary.Suspicious > 0 {
+		if threshold == ThresholdSuspicious && (res.Summary.Suspicious > 0 || res.Summary.HashMismatches > 0) {
 			return true
 		}
 		return exceedsVerdict(res.Summary.HighestVerdict, threshold)
@@ -93,6 +93,9 @@ func CheckBatch(res api.BatchScanResult, threshold Threshold, ignore IgnoreSet) 
 			continue
 		}
 		if exceedsVerdict(dep.Verdict, threshold) {
+			return true
+		}
+		if threshold == ThresholdSuspicious && strings.EqualFold(dep.HashStatus, "mismatch") {
 			return true
 		}
 	}
@@ -146,6 +149,86 @@ func CheckSARIF(raw []byte, threshold Threshold, ignore IgnoreSet) bool {
 			}
 		}
 	}
+	switch threshold {
+	case ThresholdMalicious:
+		return hasMalicious
+	case ThresholdSuspicious:
+		return hasMalicious || hasSuspicious
+	default:
+		return false
+	}
+}
+
+// CheckCycloneDX evaluates a raw CycloneDX 1.6 JSON payload against threshold.
+func CheckCycloneDX(raw []byte, threshold Threshold, ignore IgnoreSet) bool {
+	if threshold == ThresholdNone || len(raw) == 0 {
+		return false
+	}
+	var doc struct {
+		Components []struct {
+			BOMRef     string `json:"bom-ref"`
+			PURL       string `json:"purl"`
+			Properties []struct {
+				Name  string `json:"name"`
+				Value string `json:"value"`
+			} `json:"properties"`
+		} `json:"components"`
+		Vulnerabilities []struct {
+			Analysis struct {
+				State string `json:"state"`
+			} `json:"analysis"`
+			Affects []struct {
+				Ref string `json:"ref"`
+			} `json:"affects"`
+		} `json:"vulnerabilities"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return false
+	}
+
+	var hasMalicious, hasSuspicious bool
+	for _, comp := range doc.Components {
+		key := comp.PURL
+		if key == "" {
+			key = comp.BOMRef
+		}
+		if key != "" && ignore.Contains(key) {
+			continue
+		}
+		for _, prop := range comp.Properties {
+			switch prop.Name {
+			case "libsentra:verdict":
+				if strings.EqualFold(prop.Value, "MALICIOUS") {
+					hasMalicious = true
+				} else if strings.EqualFold(prop.Value, "SUSPICIOUS") {
+					hasSuspicious = true
+				}
+			case "libsentra:hash_status":
+				if strings.EqualFold(prop.Value, "mismatch") {
+					hasSuspicious = true
+				}
+			}
+		}
+	}
+	for _, vuln := range doc.Vulnerabilities {
+		allIgnored := len(vuln.Affects) > 0
+		for _, a := range vuln.Affects {
+			if a.Ref == "" || !ignore.Contains(a.Ref) {
+				allIgnored = false
+				break
+			}
+		}
+		if allIgnored {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(vuln.Analysis.State)) {
+		case "exploitable":
+			hasMalicious = true
+		case "in_triage":
+			hasSuspicious = true
+		}
+	}
+
 	switch threshold {
 	case ThresholdMalicious:
 		return hasMalicious

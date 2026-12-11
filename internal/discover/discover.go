@@ -48,10 +48,18 @@ func IsManifestFilename(name string) bool {
 		"directory.packages.props",
 		"cargo.lock",
 		"composer.lock",
-		"pubspec.lock":
+		"pubspec.lock",
+		"bom.json",
+		"sbom.json",
+		"aibom.json",
+		"mlbom.json":
 		return true
 	}
-	if strings.HasSuffix(base, ".packages.lock.json") || strings.HasSuffix(base, ".csproj") {
+	if strings.HasSuffix(base, ".packages.lock.json") ||
+		strings.HasSuffix(base, ".csproj") ||
+		strings.HasSuffix(base, ".cdx.json") ||
+		strings.HasSuffix(base, ".cyclonedx.json") ||
+		strings.HasSuffix(base, ".spdx.json") {
 		return true
 	}
 	if strings.HasPrefix(base, "requirements-") && strings.HasSuffix(base, ".txt") {

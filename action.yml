@@ -18,7 +18,7 @@ inputs:
     required: false
     default: "malicious"
   format:
-    description: "Output format: table, json, sarif, or markdown"
+    description: "Output format: table, json, sarif, cyclonedx, or markdown"
     required: false
     default: "table"
   sarif-file:
@@ -26,7 +26,7 @@ inputs:
     required: false
     default: ""
   version:
-    description: "libsentra CLI release tag (e.g. v0.1.4) or latest"
+    description: "libsentra CLI release tag (e.g. v0.1.5) or latest"
     required: false
     default: "latest"
   api-url:

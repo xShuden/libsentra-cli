@@ -18,10 +18,11 @@ import (
 type Format string
 
 const (
-	FormatTable    Format = "table"
-	FormatJSON     Format = "json"
-	FormatSARIF    Format = "sarif"
-	FormatMarkdown Format = "markdown"
+	FormatTable     Format = "table"
+	FormatJSON      Format = "json"
+	FormatSARIF     Format = "sarif"
+	FormatCycloneDX Format = "cyclonedx"
+	FormatMarkdown  Format = "markdown"
 )
 
 // ParseFormat normalizes and validates --format.
@@ -33,10 +34,12 @@ func ParseFormat(raw string) (Format, error) {
 		return FormatJSON, nil
 	case "sarif":
 		return FormatSARIF, nil
+	case "cyclonedx", "cdx", "cyclonedx-json":
+		return FormatCycloneDX, nil
 	case "markdown", "md":
 		return FormatMarkdown, nil
 	default:
-		return "", fmt.Errorf("invalid format %q (expected table, json, sarif, or markdown)", raw)
+		return "", fmt.Errorf("invalid format %q (expected table, json, sarif, cyclonedx, or markdown)", raw)
 	}
 }
 
@@ -107,6 +110,94 @@ func MergeSARIF(docs [][]byte) ([]byte, error) {
 		}
 		merged.Runs = append(merged.Runs, doc.Runs...)
 	}
+	b, err := json.MarshalIndent(merged, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(b, '\n'), nil
+}
+
+// MergeCycloneDX combines multiple CycloneDX 1.6 JSON documents into one BOM,
+// deduplicating components by bom-ref and vulnerabilities by id.
+func MergeCycloneDX(docs [][]byte) ([]byte, error) {
+	if len(docs) == 1 {
+		var pretty bytes.Buffer
+		if err := json.Indent(&pretty, docs[0], "", "  "); err == nil {
+			pretty.WriteByte('\n')
+			return pretty.Bytes(), nil
+		}
+		return append(bytes.TrimSpace(docs[0]), '\n'), nil
+	}
+
+	type cdxContainer struct {
+		Schema          string            `json:"$schema,omitempty"`
+		BomFormat       string            `json:"bomFormat"`
+		SpecVersion     string            `json:"specVersion"`
+		SerialNumber    string            `json:"serialNumber,omitempty"`
+		Version         int               `json:"version"`
+		Metadata        json.RawMessage   `json:"metadata,omitempty"`
+		Components      []json.RawMessage `json:"components"`
+		Vulnerabilities []json.RawMessage `json:"vulnerabilities,omitempty"`
+	}
+
+	merged := cdxContainer{
+		Schema:      "http://cyclonedx.org/schema/bom-1.6.schema.json",
+		BomFormat:   "CycloneDX",
+		SpecVersion: "1.6",
+		Version:     1,
+		Components:  make([]json.RawMessage, 0),
+	}
+	seenComp := make(map[string]struct{})
+	seenVuln := make(map[string]struct{})
+
+	for idx, raw := range docs {
+		var doc cdxContainer
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			return nil, fmt.Errorf("parse CycloneDX document: %w", err)
+		}
+		if idx == 0 {
+			if doc.Schema != "" {
+				merged.Schema = doc.Schema
+			}
+			if doc.SpecVersion != "" {
+				merged.SpecVersion = doc.SpecVersion
+			}
+			merged.SerialNumber = doc.SerialNumber
+			merged.Metadata = doc.Metadata
+		}
+		for _, compRaw := range doc.Components {
+			var idProbe struct {
+				BOMRef string `json:"bom-ref"`
+				PURL   string `json:"purl"`
+			}
+			_ = json.Unmarshal(compRaw, &idProbe)
+			key := idProbe.BOMRef
+			if key == "" {
+				key = idProbe.PURL
+			}
+			if key != "" {
+				if _, exists := seenComp[key]; exists {
+					continue
+				}
+				seenComp[key] = struct{}{}
+			}
+			merged.Components = append(merged.Components, compRaw)
+		}
+		for _, vulnRaw := range doc.Vulnerabilities {
+			var idProbe struct {
+				ID string `json:"id"`
+			}
+			_ = json.Unmarshal(vulnRaw, &idProbe)
+			if idProbe.ID != "" {
+				if _, exists := seenVuln[idProbe.ID]; exists {
+					continue
+				}
+				seenVuln[idProbe.ID] = struct{}{}
+			}
+			merged.Vulnerabilities = append(merged.Vulnerabilities, vulnRaw)
+		}
+	}
+
 	b, err := json.MarshalIndent(merged, "", "  ")
 	if err != nil {
 		return nil, err
@@ -244,6 +335,8 @@ func RenderBatchReports(w io.Writer, items []BatchReportItem, format Format, rl 
 			bundle.Summary.Malicious += item.Result.Summary.Malicious
 			bundle.Summary.Inconclusive += item.Result.Summary.Inconclusive
 			bundle.Summary.Error += item.Result.Summary.Error
+			bundle.Summary.HashVerified += item.Result.Summary.HashVerified
+			bundle.Summary.HashMismatches += item.Result.Summary.HashMismatches
 			bundle.Manifests = append(bundle.Manifests, struct {
 				Path   string              `json:"path"`
 				Result api.BatchScanResult `json:"result"`
@@ -257,7 +350,7 @@ func RenderBatchReports(w io.Writer, items []BatchReportItem, format Format, rl 
 		return WriteRawJSON(w, b)
 	}
 
-	var totDeps, totClean, totSusp, totMal, totInc, totErr, totPending int
+	var totDeps, totClean, totSusp, totMal, totInc, totErr, totPending, totHashMis, totAIComp int
 	for _, item := range items {
 		s := item.Result.Summary
 		totDeps += s.TotalDependencies
@@ -267,13 +360,19 @@ func RenderBatchReports(w io.Writer, items []BatchReportItem, format Format, rl 
 		totInc += s.Inconclusive
 		totErr += s.Error
 		totPending += s.NotAnalyzed
+		totHashMis += s.HashMismatches
+		totAIComp += len(item.Result.AIComponents)
 	}
 
 	if format == FormatMarkdown {
 		fmt.Fprintln(w, "### LibSentra Supply-Chain Scan Summary")
 		fmt.Fprintln(w)
-		fmt.Fprintf(w, "- **Manifests scanned:** %d\n- **Dependencies:** %d (%d clean, %d suspicious, %d malicious, %d pending)\n\n",
+		fmt.Fprintf(w, "- **Manifests scanned:** %d\n- **Dependencies:** %d (%d clean, %d suspicious, %d malicious, %d pending)\n",
 			len(items), totDeps, totClean, totSusp, totMal, totPending)
+		if totHashMis > 0 || totAIComp > 0 {
+			fmt.Fprintf(w, "- **SBOM / AI Checks:** %d hash mismatches, %d AI components\n", totHashMis, totAIComp)
+		}
+		fmt.Fprintln(w)
 		fmt.Fprintln(w, "| Manifest | Dependencies | Clean | Suspicious | Malicious | Pending | Policy |")
 		fmt.Fprintln(w, "|---|---:|---:|---:|---:|---:|---|")
 		for _, item := range items {
@@ -285,13 +384,18 @@ func RenderBatchReports(w io.Writer, items []BatchReportItem, format Format, rl 
 		for _, item := range items {
 			for _, dep := range item.Result.Dependencies {
 				v := strings.ToUpper(strings.TrimSpace(dep.Verdict))
-				if v == "MALICIOUS" || v == "SUSPICIOUS" || v == "ERROR" || v == "INCONCLUSIVE" {
+				isMismatch := strings.EqualFold(dep.HashStatus, "mismatch")
+				if v == "MALICIOUS" || v == "SUSPICIOUS" || v == "ERROR" || v == "INCONCLUSIVE" || isMismatch {
 					summary := "-"
 					if len(dep.Findings) > 0 {
 						summary = dep.Findings[0].Description
 					}
+					label := HumanVerdict(v)
+					if isMismatch {
+						label += " / Hash Mismatch"
+					}
 					flaggedRows = append(flaggedRows, fmt.Sprintf("| `%s` | `%s` | %s | %s | %s |",
-						escapeMD(item.Path), escapeMD(dep.PURL), escapeMD(HumanVerdict(v)), escapeMD(dep.PolicyDecision), escapeMD(summary)))
+						escapeMD(item.Path), escapeMD(dep.PURL), escapeMD(label), escapeMD(dep.PolicyDecision), escapeMD(summary)))
 				}
 			}
 		}
@@ -316,7 +420,7 @@ func RenderBatchReports(w io.Writer, items []BatchReportItem, format Format, rl 
 	if len(items) > 1 {
 		fmt.Fprintf(tw, "TOTAL (%d)\t%d\t%d\t%d\t%d\t%d\t%s\n",
 			len(items), totDeps, totClean, totSusp, totMal, totPending,
-			overallPolicyFromCounts(totMal, totSusp, totInc, totErr))
+			overallPolicyFromCounts(totMal, totSusp, totInc, totErr, totHashMis))
 	}
 	if err := tw.Flush(); err != nil {
 		return err
@@ -326,7 +430,8 @@ func RenderBatchReports(w io.Writer, items []BatchReportItem, format Format, rl 
 	for _, item := range items {
 		for _, dep := range item.Result.Dependencies {
 			v := strings.ToUpper(strings.TrimSpace(dep.Verdict))
-			if v == "MALICIOUS" || v == "SUSPICIOUS" || v == "ERROR" || v == "INCONCLUSIVE" {
+			isMismatch := strings.EqualFold(dep.HashStatus, "mismatch")
+			if v == "MALICIOUS" || v == "SUSPICIOUS" || v == "ERROR" || v == "INCONCLUSIVE" || isMismatch {
 				if !anyFlagged {
 					fmt.Fprintln(w)
 					anyFlagged = true
@@ -335,10 +440,17 @@ func RenderBatchReports(w io.Writer, items []BatchReportItem, format Format, rl 
 				if len(dep.Findings) > 0 {
 					top = dep.Findings[0].Description
 				}
+				badge := HumanVerdict(v)
+				if isMismatch {
+					badge = "Hash Mismatch"
+				}
 				fmt.Fprintf(w, "  [%s] %s (%s): %s\n",
-					sanitizeTerminal(HumanVerdict(v)), sanitizeTerminal(dep.PURL), sanitizeTerminal(item.Path), sanitizeTerminal(top))
+					sanitizeTerminal(badge), sanitizeTerminal(dep.PURL), sanitizeTerminal(item.Path), sanitizeTerminal(top))
 			}
 		}
+	}
+	if totAIComp > 0 {
+		fmt.Fprintf(w, "\nAI / ML components in SBOM: %d\n", totAIComp)
 	}
 	writeRateLimitLine(w, rl)
 	return nil
@@ -390,14 +502,14 @@ func RenderDiff(w io.Writer, d api.DiffResult, format Format, raw []byte, rl api
 }
 
 func overallPolicyFromSummary(s api.BatchSummary) string {
-	return overallPolicyFromCounts(s.Malicious, s.Suspicious, s.Inconclusive, s.Error)
+	return overallPolicyFromCounts(s.Malicious, s.Suspicious, s.Inconclusive, s.Error, s.HashMismatches)
 }
 
-func overallPolicyFromCounts(mal, susp, inc, errCnt int) string {
+func overallPolicyFromCounts(mal, susp, inc, errCnt, hashMis int) string {
 	switch {
 	case mal > 0:
 		return "BLOCK"
-	case susp > 0 || inc > 0 || errCnt > 0:
+	case susp > 0 || inc > 0 || errCnt > 0 || hashMis > 0:
 		return "REVIEW"
 	default:
 		return "ALLOW"
